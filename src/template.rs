@@ -1,12 +1,13 @@
 //! Strings with `${...}` expressions in them, parsed once and evaluated later.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::evaluator::{Evaluator, VariableResolver};
 use crate::parser;
 use crate::types::coerce::{Coercions, STANDARD};
 use crate::types::error::{Error, Result};
-use crate::types::expression::Expr;
+use crate::types::expression::Expression;
 use crate::types::value::Value;
 
 /// A string with zero or more `${...}` expressions, parsed but not evaluated.
@@ -35,7 +36,8 @@ use crate::types::value::Value;
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
-    source: String,
+    /// Shared with every expression in `segments`.
+    source: Arc<str>,
     segments: Vec<Segment>,
 }
 
@@ -46,7 +48,9 @@ pub enum Segment {
     Literal(String),
     /// A `${...}` expression.
     Expression {
-        expr: Expr,
+        /// Shares the template's source: its [`Expression::source`] is the
+        /// whole template, and its spans are positions in it.
+        expr: Expression,
         /// Byte range of the whole `${...}` in [`Template::source`].
         span: Range<usize>,
     },
@@ -65,6 +69,7 @@ impl Template {
     /// As [`Template::parse`], with the given limits, which apply to each
     /// `${...}` separately.
     pub fn parse_with(input: &str, options: &parser::ParseOptions) -> Result<Template> {
+        let source: Arc<str> = Arc::from(input);
         let mut segments = Vec::new();
         let mut literal = String::new();
         let mut pos = 0;
@@ -91,7 +96,7 @@ impl Template {
             // they would be relative to the slice, earlier and possibly on the
             // wrong line.
             let start = dollar + 2;
-            let (expr, consumed) = parser::parse_internal(parser::Origin::fragment(input, start), parser::Rule::delimited_expr, options)?;
+            let (expr, consumed) = parser::parse_internal(&source, start, parser::Rule::delimited_expr, options)?;
             let end = start + consumed;
             segments.push(Segment::Expression { expr, span: dollar..end });
             pos = end;
@@ -102,7 +107,7 @@ impl Template {
             segments.push(Segment::Literal(literal));
         }
 
-        Ok(Template { source: input.to_string(), segments })
+        Ok(Template { source, segments })
     }
 
     /// The text as written, before escapes are applied.
@@ -131,6 +136,9 @@ impl Template {
 
     /// Evaluate every expression, rendered with `Display`, and join the results to
     /// the literal text.
+    ///
+    /// The template is unchanged by this, so it can be evaluated again, with the
+    /// same or different variables.
     pub fn evaluate<T: VariableResolver>(&self, resolver: &T) -> Result<String> {
         self.evaluate_with(resolver, &STANDARD)
     }
@@ -245,15 +253,15 @@ mod tests {
     fn segments_and_source() {
         let t = Template::parse("a${x}b${name}").unwrap();
         assert_eq!(t.source(), "a${x}b${name}");
-        assert_eq!(
-            t.segments(),
-            &[
-                Segment::Literal("a".into()),
-                Segment::Expression { expr: Expr::Var("x".into()), span: 1..5 },
-                Segment::Literal("b".into()),
-                Segment::Expression { expr: Expr::Var("name".into()), span: 6..13 },
-            ]
-        );
+        let shape: Vec<_> = t
+            .segments()
+            .iter()
+            .map(|s| match s {
+                Segment::Literal(text) => (text.as_str(), None),
+                Segment::Expression { expr, span } => (expr.as_str(), Some(span.clone())),
+            })
+            .collect();
+        assert_eq!(shape, [("a", None), ("x", Some(1..5)), ("b", None), ("name", Some(6..13))]);
         assert_eq!(&t.source()[1..5], "${x}");
         assert_eq!(&t.source()[6..13], "${name}");
         assert_eq!(t.evaluate(&Vars).unwrap(), "a10bworld");

@@ -2,7 +2,7 @@ use crate::parser;
 use crate::template::Template;
 use crate::types::coerce::{Coercions, Context, Number, STANDARD};
 use crate::types::error::{Error, Result};
-use crate::types::expression::{BinaryOp, Expr, UnaryOp};
+use crate::types::expression::{BinaryOp, Expression, NodeId, NodeKind, UnaryOp};
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 use crate::types::{dict, list};
@@ -65,6 +65,35 @@ fn compare_numbers(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// A step of [`Evaluator::evaluate`].
+#[derive(Clone, Copy)]
+enum Task {
+    /// Evaluate the node, leaving its value on top of the value stack.
+    Eval(NodeId),
+    /// Apply the node's operation to its operands, on top of the value stack.
+    Apply(NodeId),
+    /// Check that the dictionary key just beneath the top of the value stack is
+    /// a string.
+    CheckKey,
+    /// The binary node's operators from this one on remain to be applied; the
+    /// value to their left is on top of the value stack.
+    Binary(NodeId, usize),
+    /// Apply the operator to the two values on top of the value stack.
+    ApplyBinary(BinaryOp),
+    /// Replace the value on top of the value stack with its truth value.
+    ToBool,
+}
+
+/// The value on top of the evaluator's value stack, removed.
+fn pop(values: &mut Vec<Value>) -> Value {
+    values.pop().expect("an operand on the value stack")
+}
+
+/// The top `n` values of the evaluator's value stack, bottom first, removed.
+fn take(values: &mut Vec<Value>, n: usize) -> Vec<Value> {
+    values.split_off(values.len() - n)
+}
+
 pub struct Evaluator<'a, R: VariableResolver> {
     resolver: &'a R,
     context: Context<'a>,
@@ -79,56 +108,137 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         Self { resolver, context: Context::new(coercions) }
     }
 
-    pub fn evaluate(&self, expr: &Expr) -> Result<Value> {
-        match expr {
-            Expr::Literal(p) => Ok(Value::Primitive(p.clone())),
-            Expr::Var(name) => self.eval_var(name),
-            Expr::ListLiteral(items) => {
-                let mut vals = Vec::with_capacity(items.len());
-                for e in items {
-                    vals.push(self.evaluate(e)?);
+    /// Evaluate `expr`.
+    ///
+    /// Operands are evaluated left to right, then their operation is applied;
+    /// only `&&` and `||` skip their right operand. So `a[i]` evaluates `a` and
+    /// `i` before checking either's type, a dictionary literal evaluates each key
+    /// and then its value before checking that the key is a string, and a call
+    /// evaluates the callee and then every argument before calling.
+    ///
+    /// Uses an explicit work stack rather than recursion, so the native stack
+    /// it needs does not grow with how deeply `expr` nests. Resolvers, objects
+    /// and functions it calls out to need whatever stack they use themselves.
+    pub fn evaluate(&self, expr: &Expression) -> Result<Value> {
+        // What remains to do, last first.
+        let mut tasks = vec![Task::Eval(expr.root())];
+        // Operands evaluated so far, each on top of those to its left.
+        let mut values: Vec<Value> = Vec::new();
+
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Eval(id) => match &expr.node(id).kind {
+                    NodeKind::Literal(p) => values.push(Value::Primitive(p.clone())),
+                    NodeKind::Var(name) => values.push(self.eval_var(name)?),
+                    NodeKind::Group(inner) => tasks.push(Task::Eval(*inner)),
+                    NodeKind::List(items) => {
+                        tasks.push(Task::Apply(id));
+                        tasks.extend(items.iter().rev().map(|&item| Task::Eval(item)));
+                    }
+                    NodeKind::Dict(pairs) => {
+                        tasks.push(Task::Apply(id));
+                        for &(key, value) in pairs.iter().rev() {
+                            tasks.extend([Task::CheckKey, Task::Eval(value), Task::Eval(key)]);
+                        }
+                    }
+                    NodeKind::Member { object, .. } => tasks.extend([Task::Apply(id), Task::Eval(*object)]),
+                    NodeKind::Index { object, index } => tasks.extend([Task::Apply(id), Task::Eval(*index), Task::Eval(*object)]),
+                    NodeKind::Call { callee, args } => {
+                        tasks.push(Task::Apply(id));
+                        tasks.extend(args.iter().rev().map(|&arg| Task::Eval(arg)));
+                        tasks.push(Task::Eval(*callee));
+                    }
+                    NodeKind::Unary { operand, .. } => tasks.extend([Task::Apply(id), Task::Eval(*operand)]),
+                    NodeKind::Binary { first, .. } => tasks.extend([Task::Binary(id, 0), Task::Eval(*first)]),
+                    NodeKind::Power(operands) => {
+                        tasks.push(Task::Apply(id));
+                        tasks.extend(operands.iter().rev().map(|&operand| Task::Eval(operand)));
+                    }
+                },
+                Task::Apply(id) => {
+                    let value = self.apply(&expr.node(id).kind, &mut values)?;
+                    values.push(value);
                 }
-                Ok(list::new(vals))
-            }
-            Expr::DictLiteral(pairs) => {
-                let mut map = std::collections::BTreeMap::new();
-                for (k_expr, v_expr) in pairs {
-                    // evaluate key first, then value, left-to-right
-                    let key_v = self.evaluate(k_expr)?;
-                    let key_s = if let Value::Primitive(Primitive::Str(s)) = key_v {
-                        s
-                    } else {
+                Task::CheckKey => {
+                    // the key sits just beneath its value
+                    if !matches!(values[values.len() - 2], Value::Primitive(Primitive::Str(_))) {
                         return Err(Error::TypeMismatch("dict key must be a string".into()));
+                    }
+                }
+                Task::Binary(id, i) => {
+                    let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
+                        unreachable!("Task::Binary names a binary node");
                     };
-                    let v = self.evaluate(v_expr)?;
+                    // past the last operator, the value on top is the result
+                    let Some(&(op, right)) = rest.get(i) else { continue };
+                    match op {
+                        BinaryOp::Or | BinaryOp::And => {
+                            let left = self.context.to_bool(&pop(&mut values))?;
+                            tasks.push(Task::Binary(id, i + 1));
+                            // `true || ...` and `false && ...` are settled by the left
+                            if left == (op == BinaryOp::Or) {
+                                values.push(Value::from(left));
+                            } else {
+                                tasks.extend([Task::ToBool, Task::Eval(right)]);
+                            }
+                        }
+                        _ => tasks.extend([Task::Binary(id, i + 1), Task::ApplyBinary(op), Task::Eval(right)]),
+                    }
+                }
+                Task::ApplyBinary(op) => {
+                    let right = pop(&mut values);
+                    let left = pop(&mut values);
+                    values.push(self.apply_binary(op, left, right)?);
+                }
+                Task::ToBool => {
+                    let value = self.context.to_bool(&pop(&mut values))?;
+                    values.push(Value::from(value));
+                }
+            }
+        }
+
+        debug_assert_eq!(values.len(), 1, "evaluation leaves exactly the result");
+        Ok(pop(&mut values))
+    }
+
+    /// Applies the operation `kind` to its operands, which are on top of
+    /// `values`, the last one topmost. Removes them.
+    fn apply(&self, kind: &NodeKind, values: &mut Vec<Value>) -> Result<Value> {
+        match kind {
+            NodeKind::List(items) => Ok(list::new(take(values, items.len()))),
+            NodeKind::Dict(pairs) => {
+                let mut map = std::collections::BTreeMap::new();
+                let mut entries = take(values, 2 * pairs.len()).into_iter();
+                while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+                    let Value::Primitive(Primitive::Str(key)) = key else {
+                        unreachable!("Task::CheckKey has checked every key");
+                    };
                     // duplicates allowed: last wins
-                    map.insert(key_s, v);
+                    map.insert(key, value);
                 }
                 Ok(dict::new(map))
             }
-            Expr::Call { callee, args } => self.eval_call(callee, args),
-            Expr::Member { object, field } => {
-                let obj = self.evaluate(object)?;
-                obj.get_member(field)
-            }
-            Expr::Index { object, index } => {
-                let obj_v = self.evaluate(object)?;
-                match obj_v {
-                    Value::Object(obj) => {
-                        let idx_v = self.evaluate(index)?;
-                        if let Value::Primitive(Primitive::Int(i)) = idx_v {
-                            obj.get_index(i)
-                        } else if let Value::Primitive(Primitive::Str(s)) = idx_v {
-                            obj.get_key_value(&s)
-                        } else {
-                            Err(Error::NotIndexable(idx_v.as_str_lossy()))
-                        }
-                    }
+            NodeKind::Member { field, .. } => pop(values).get_member(field),
+            NodeKind::Index { .. } => {
+                let index = pop(values);
+                match pop(values) {
+                    Value::Object(obj) => match index {
+                        Value::Primitive(Primitive::Int(i)) => obj.get_index(i),
+                        Value::Primitive(Primitive::Str(s)) => obj.get_key_value(&s),
+                        other => Err(Error::NotIndexable(other.as_str_lossy())),
+                    },
                     other => Err(Error::NotIndexable(other.type_name().into())),
                 }
             }
-            Expr::Unary { op, expr } => {
-                let v = self.evaluate(expr)?;
+            NodeKind::Call { args, .. } => {
+                let args = take(values, args.len());
+                match pop(values) {
+                    Value::Object(obj) => obj.call(&args, &self.context),
+                    _ => Err(Error::NotCallable),
+                }
+            }
+            NodeKind::Unary { op, .. } => {
+                let v = pop(values);
                 match op {
                     UnaryOp::Not => {
                         let b = self.context.to_bool(&v)?;
@@ -144,21 +254,17 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     },
                 }
             }
-            Expr::Binary { first, rest } => {
-                let mut value = self.evaluate(first)?;
-                for (op, right) in rest {
-                    value = self.eval_binary(*op, value, right)?;
-                }
-                Ok(value)
-            }
-            Expr::Power { bases, exponent } => {
-                // operands are evaluated left to right, then combined right to left
-                let bases = bases.iter().map(|base| self.evaluate(base)).collect::<Result<Vec<_>>>()?;
-                let mut value = self.evaluate(exponent)?;
-                for base in bases.into_iter().rev() {
+            NodeKind::Power(operands) => {
+                // evaluated left to right, combined right to left
+                let mut operands = take(values, operands.len());
+                let mut value = operands.pop().expect("a power has operands");
+                for base in operands.into_iter().rev() {
                     value = self.power(base, value)?;
                 }
                 Ok(value)
+            }
+            NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Binary { .. } => {
+                unreachable!("evaluated without Task::Apply")
             }
         }
     }
@@ -170,48 +276,11 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         }
     }
 
-    fn eval_call(&self, callee: &Expr, args: &Vec<Expr>) -> Result<Value> {
-        let callee_v = self.evaluate(callee)?;
-        match callee_v {
-            Value::Object(obj) => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.evaluate(a)?);
-                }
-                obj.call(&vals, &self.context)
-            }
-            _ => Err(Error::NotCallable),
-        }
-    }
-
-    /// Applies `op` to an evaluated `left` and an unevaluated `right`, which `||`
-    /// and `&&` evaluate only when needed.
-    fn eval_binary(&self, op: BinaryOp, left: Value, right: &Expr) -> Result<Value> {
-        use BinaryOp::*;
-        match op {
-            Or => {
-                if self.context.to_bool(&left)? {
-                    return Ok(Value::Primitive(Primitive::Bool(true)));
-                }
-                let right = self.evaluate(right)?;
-                Ok(Value::Primitive(Primitive::Bool(self.context.to_bool(&right)?)))
-            }
-            And => {
-                if !self.context.to_bool(&left)? {
-                    return Ok(Value::Primitive(Primitive::Bool(false)));
-                }
-                let right = self.evaluate(right)?;
-                Ok(Value::Primitive(Primitive::Bool(self.context.to_bool(&right)?)))
-            }
-            _ => self.apply_binary(op, left, self.evaluate(right)?),
-        }
-    }
-
     /// Applies an operator that always needs both operands, i.e. any but `||` and `&&`.
     fn apply_binary(&self, op: BinaryOp, left: Value, right: Value) -> Result<Value> {
         use BinaryOp::*;
         match op {
-            Or | And => unreachable!("logical operators short-circuit in eval_binary"),
+            Or | And => unreachable!("logical operators short-circuit in evaluate"),
             Eq => Ok(Value::Primitive(Primitive::Bool(left == right))),
             Ne => Ok(Value::Primitive(Primitive::Bool(left != right))),
             Lt | Le | Gt | Ge => {
