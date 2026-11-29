@@ -406,6 +406,47 @@ mod tests {
         assert_eq!(copy.evaluate(&Vars).unwrap(), "11");
     }
 
+    /// Evaluating leaves nothing behind in the template: every rendering of it
+    /// is the same.
+    #[test]
+    fn rendering_repeatedly_gives_the_same_text() {
+        let t = Template::parse("${x} ${name.toUpper()} ${[x, x * 2][1]} ${{'k': name}['k']} ${x > 5 && name != ''} ${-(x ^ 2)} $${x}").unwrap();
+        let first = t.evaluate(&Vars).unwrap();
+        assert_eq!(first, "10 WORLD 20 world true -100 ${x}");
+        for _ in 0..5 {
+            assert_eq!(t.evaluate(&Vars).unwrap(), first);
+            assert_eq!(t.evaluate_rendered(&Vars, &STANDARD, |v| Ok(v.to_string())).unwrap(), first);
+        }
+        // and a failure does not disturb the next rendering either
+        let partial = Template::parse("${x} ${missing}").unwrap();
+        for _ in 0..3 {
+            assert!(partial.evaluate(&Vars).is_err());
+        }
+        assert_eq!(t.evaluate(&Vars).unwrap(), first);
+    }
+
+    /// The expressions share the template's source, so their spans are
+    /// positions in the template.
+    #[test]
+    fn expressions_share_the_template_source() {
+        // ............................0123456789012345 (é is two bytes)
+        let t = Template::parse("ab ${ x + 1 } é${name}").unwrap();
+        let exprs: Vec<_> = t
+            .segments()
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Expression { expr, .. } => Some(expr),
+                Segment::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(exprs.len(), 2);
+        for expr in &exprs {
+            assert_eq!(expr.source(), t.source());
+        }
+        assert_eq!((exprs[0].span(), exprs[0].as_str()), (6..11, "x + 1"));
+        assert_eq!((exprs[1].span(), exprs[1].as_str()), (18..22, "name"));
+    }
+
     /// Renders scalars with `Display`, rejects anything else.
     fn scalars_only(value: &Value) -> Result<String> {
         match value {

@@ -45,6 +45,10 @@ A small expression language with variables, function calls, simple types and com
     - Arithmetic on two integers stays an integer, except for '/' and '^', which always produce a float (5 / 2 is 2.5).
     - Integers are 64-bit and signed; a result that does not fit is an error rather than a wrapped or truncated value. Floats follow IEEE 754 and saturate to infinity instead.
     - '==' and '!=' do not coerce: an integer never equals a float, and a string never equals a number.
+- Evaluation order
+  - Operands are evaluated left to right, and then the operation is applied. Only `&&` and `||` skip their right side, when the left side already decides the result; a skipped side looks up no variables.
+  - So the type checks come after every operand: `a[i]` evaluates `a` and then `i` before checking that `a` can be indexed by `i`; `f(x, y)` evaluates `f`, `x` and `y` before checking that `f` is callable; a dictionary literal evaluates each key and then its value before checking that the key is a string.
+  - `a ^ b ^ c` evaluates `a`, `b` and `c` in that order and then computes `a ^ (b ^ c)`.
 - Truthiness (used by !, &&, ||)
   - These are the rules of the default coercion policy; see "Custom coercions" below to change them.
   - Numbers: 0/0.0 is false; any other number is true.
@@ -55,19 +59,41 @@ A small expression language with variables, function calls, simple types and com
 - Custom coercions (library API)
   - Truthiness and "what counts as a number" are decided by a `Coercions` policy rather than being fixed in the language.
   - `StandardCoercions` (the default) implements the rules above; `StrictCoercions` accepts only real bools and real numbers.
-  - Pass your own with `evaluate_with(...)`, `evaluate_interpolations_with(...)`, or `Evaluator::new_with_coercions(...)`.
+  - Pass your own with `evaluate_with(...)`, `evaluate_interpolations_with(...)`, `Expression::evaluate_with(...)`, `Template::evaluate_with(...)`, or `Evaluator::new_with_coercions(...)`.
   - The policy reaches into function bodies too: a function receives a `Context` and should convert arguments with `cx.to_bool(v)` / `cx.to_number(v)` rather than matching on `Value` directly, so it agrees with the operators.
   - `to_number` reports whether it found an integer or a float, so integer operands can produce integer results.
   - Turning values into text is deliberately not part of the policy; that is formatting, and it goes through `Display`.
+- Parsed expressions (library API)
+  - `Expression::parse(...)` parses once and reports syntax errors up front; the `Expression` can then be evaluated any number of times with `evaluate(...)` or `evaluate_with(...)`:
+
+    ```rust
+    use simple_expressions::evaluator::VariableResolver;
+    use simple_expressions::types::expression::Expression;
+    use simple_expressions::types::value::Value;
+
+    struct Vars;
+    impl VariableResolver for Vars {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            (name == "price").then(|| Value::from(40i64))
+        }
+    }
+
+    let total = Expression::parse("price + 2").unwrap();
+    assert_eq!(total.evaluate(&Vars).unwrap(), Value::from(42i64));
+    ```
+
+  - An `Expression` is opaque. It keeps the text it was parsed from (`source()`, `span()`, `as_str()`), is cheap to clone, and can be shared between threads.
+  - Evaluating or dropping an `Expression` does not recurse, however deeply it nests, so it needs only a small, fixed amount of native stack. Resolvers, objects and functions that it calls need whatever stack they use themselves.
 - String interpolation (library API)
   - `evaluate_interpolations(...)` replaces each `${ ... }` with the value of the contained expression, rendered with `Display`. Example: "Hello ${1 + 2}" yields "Hello 3". A missing closing '}' is a parse error.
   - `$${` produces a literal `${`, so "$${x}" yields "${x}" (before 0.5.0 it yielded `$` followed by the value of `x`). Any other `$` is literal text.
   - `Template::parse(...)` parses once and reports syntax errors up front; the template can then be evaluated many times. `evaluate_rendered(...)` takes a closure that turns each value into text, e.g. to reject lists.
+  - Each `${ ... }` is a `Segment::Expression` holding an `Expression` whose `source()` is the whole template, so its positions are positions in the template.
   - Evaluation and rendering failures are `Error::InterpolationFailed`, which says which `${ ... }` failed.
 - Nesting limit (library API)
   - An expression may nest at most 64 levels deep by default. A literal or variable is one level. A run of binary operators at the same precedence adds one level to its deepest operand, regardless of length. For example, `a + b - c + d` has depth two, and `a + b * c` has depth three. Each unary operator, field access, index, call, list, dictionary, and pair of parentheses adds a level.
   - Deeper input is a parse error rather than a stack overflow that aborts the process. pest matches brackets before the limit is checked, though, so for brackets nested far past it the error comes from pest's own stack guard ("stack limit reached"). That guard is automatic only on the x86_64 and aarch64 `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets. Elsewhere, including musl Linux and windows-gnu, enable this crate's `stack-guard` feature or bound the input's length.
-  - Change the limit with `ParseOptions::default().with_max_depth(n)`, passed to `parse_expression_with(...)` (then evaluate with `Evaluator`) or `Template::parse_with(...)`; in a template it applies to each `${ ... }` separately. Raise it only on threads with the stack to match: the default fits a 2 MiB thread even in a debug build.
+  - Change the limit with `ParseOptions::default().with_max_depth(n)`, passed to `Expression::parse_with(...)` or `Template::parse_with(...)`; in a template it applies to each `${ ... }` separately. Parsing still recurses once per level, so raise the limit only on threads with the stack to match: the default fits a 2 MiB thread even in a debug build. Evaluating and dropping what was parsed do not recurse.
 
 Built-in members and functions
 
