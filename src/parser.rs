@@ -302,7 +302,6 @@ impl Builder<'_> {
             return self.postfix(pair, outer);
         }
         let at = pair.clone();
-        let end = pair.as_span().end();
         // Each operator with where it starts.
         let mut ops: Vec<(UnaryOp, usize)> = Vec::new();
         let mut inner = pair.into_inner();
@@ -328,6 +327,9 @@ impl Builder<'_> {
         let (mut operand, depth) = self.postfix(post, outer + ops.len())?;
         let depth = depth + ops.len();
         self.check(outer + depth, &at)?;
+        // Ends where the operand does: the `unary` pair can run on over
+        // trailing whitespace and comments.
+        let end = self.bounds(operand).1;
         for (op, start) in ops.into_iter().rev() {
             operand = self.push(NodeKind::Unary { op, operand }, start, end);
         }

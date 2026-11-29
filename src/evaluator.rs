@@ -6,6 +6,7 @@ use crate::types::expression::{BinaryOp, Expression, NodeId, NodeKind, UnaryOp};
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 use crate::types::{dict, list};
+use std::collections::BTreeMap;
 
 /// Parse `input` and evaluate it.
 ///
@@ -74,11 +75,15 @@ enum Task {
     /// Apply the node's operation to its operands, on top of the value stack.
     Apply(NodeId),
     /// Check that the dictionary key just beneath the top of the value stack is
-    /// a string.
-    CheckKey,
+    /// a string, and move it and the value on top into the dictionary being
+    /// built.
+    InsertEntry,
     /// The binary node's operators from this one on remain to be applied; the
     /// value to their left is on top of the value stack.
     Binary(NodeId, usize),
+    /// The innermost dictionary being built is complete: move it onto the value
+    /// stack.
+    FinishDict,
     /// Apply the operator to the two values on top of the value stack.
     ApplyBinary(BinaryOp),
     /// Replace the value on top of the value stack with its truth value.
@@ -129,6 +134,10 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         let mut tasks = vec![Task::Eval(expr.root())];
         // Operands evaluated so far, each on top of those to its left.
         let mut values: Vec<Value> = Vec::new();
+        // Dictionaries being built, innermost on top. Entries go in as soon as
+        // they are evaluated, so a value overwritten by a later duplicate key
+        // is released straight away.
+        let mut dicts: Vec<BTreeMap<String, Value>> = Vec::new();
 
         while let Some(task) = tasks.pop() {
             match task {
@@ -141,9 +150,10 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                         tasks.extend(items.iter().rev().map(|&item| Task::Eval(item)));
                     }
                     NodeKind::Dict(pairs) => {
-                        tasks.push(Task::Apply(id));
+                        dicts.push(BTreeMap::new());
+                        tasks.push(Task::FinishDict);
                         for &(key, value) in pairs.iter().rev() {
-                            tasks.extend([Task::CheckKey, Task::Eval(value), Task::Eval(key)]);
+                            tasks.extend([Task::InsertEntry, Task::Eval(value), Task::Eval(key)]);
                         }
                     }
                     NodeKind::Member { object, .. } => tasks.extend([Task::Apply(id), Task::Eval(*object)]),
@@ -164,12 +174,15 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     let value = self.apply(&expr.node(id).kind, &mut values)?;
                     values.push(value);
                 }
-                Task::CheckKey => {
-                    // the key sits just beneath its value
-                    if !matches!(values[values.len() - 2], Value::Primitive(Primitive::Str(_))) {
+                Task::InsertEntry => {
+                    let value = pop(&mut values);
+                    let Value::Primitive(Primitive::Str(key)) = pop(&mut values) else {
                         return Err(Error::TypeMismatch("dict key must be a string".into()));
-                    }
+                    };
+                    // duplicates allowed: last wins
+                    dicts.last_mut().expect("a dictionary being built").insert(key, value);
                 }
+                Task::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
                 Task::Binary(id, i) => {
                     let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
                         unreachable!("Task::Binary names a binary node");
@@ -211,18 +224,6 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     fn apply(&self, kind: &NodeKind, values: &mut Vec<Value>) -> Result<Value> {
         match kind {
             NodeKind::List(items) => Ok(list::new(take(values, items.len()))),
-            NodeKind::Dict(pairs) => {
-                let mut map = std::collections::BTreeMap::new();
-                let mut entries = take(values, 2 * pairs.len()).into_iter();
-                while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
-                    let Value::Primitive(Primitive::Str(key)) = key else {
-                        unreachable!("Task::CheckKey has checked every key");
-                    };
-                    // duplicates allowed: last wins
-                    map.insert(key, value);
-                }
-                Ok(dict::new(map))
-            }
             NodeKind::Member { field, .. } => pop(values).get_member(field),
             NodeKind::Index { .. } => {
                 let index = pop(values);
@@ -260,15 +261,15 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                 }
             }
             NodeKind::Power(operands) => {
-                // evaluated left to right, combined right to left
-                let mut operands = take(values, operands.len());
-                let mut value = operands.pop().expect("a power has operands");
-                for base in operands.into_iter().rev() {
-                    value = self.power(base, value)?;
+                // evaluated left to right, combined right to left: the exponent
+                // is on top, and each base beneath it
+                let mut value = pop(values);
+                for _ in 1..operands.len() {
+                    value = self.power(pop(values), value)?;
                 }
                 Ok(value)
             }
-            NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Binary { .. } => {
+            NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Dict(_) | NodeKind::Binary { .. } => {
                 unreachable!("evaluated without Task::Apply")
             }
         }
@@ -1194,6 +1195,50 @@ mod tests {
         // an operand that fails stops everything after it
         err("v1 + missing + v2", "unable to resolve variable: \"missing\"", &["v1", "missing"]);
         err("id(v1, missing, v2)", "unable to resolve variable: \"missing\"", &["id", "v1", "missing"]);
+    }
+
+    /// A value overwritten by a later duplicate key is released as soon as it
+    /// is replaced, not kept until the dictionary is complete.
+    #[test]
+    fn overwritten_dictionary_values_are_released_as_the_dictionary_is_built() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Counts {
+            live: Cell<usize>,
+            peak: Cell<usize>,
+        }
+        struct Tracked(Rc<Counts>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.live.set(self.0.live.get() - 1);
+            }
+        }
+        impl Object for Tracked {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        struct Making(Rc<Counts>);
+        impl VariableResolver for Making {
+            fn resolve(&self, _: &str) -> Option<Value> {
+                let counts = &self.0;
+                counts.live.set(counts.live.get() + 1);
+                counts.peak.set(counts.peak.get().max(counts.live.get()));
+                Some(Value::Object(Rc::new(Tracked(counts.clone()))))
+            }
+        }
+
+        let src = format!("{{{}}}.length", vec!["'k': o"; 1000].join(", "));
+        let counts = Rc::new(Counts::default());
+        let value = parser::parse_expression(&src).unwrap().evaluate(&Making(counts.clone())).unwrap();
+        assert_eq!(value, Value::from(1i64));
+        // the one in the dictionary, and the one about to replace it
+        assert_eq!(counts.peak.get(), 2);
+        assert_eq!(counts.live.get(), 0);
     }
 
     /// `&&` and `||` evaluate their right side only when the left does not

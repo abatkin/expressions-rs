@@ -274,4 +274,27 @@ pub(crate) mod tests {
         assert_eq!(spans("{'k': v}"), ["'k'", "v", "{'k': v}"]);
         assert_eq!(spans("!(a || b)"), ["a", "b", "a || b", "(a || b)", "!(a || b)"]);
     }
+
+    /// Trailing whitespace and comments belong to no node, after a unary
+    /// operator as anywhere else.
+    #[test]
+    fn spans_stop_at_the_last_token() {
+        assert_eq!(Expression::parse("- x // note").unwrap().as_str(), "- x");
+        assert_eq!(Expression::parse("!x\n").unwrap().as_str(), "!x");
+        assert_eq!(spans("1 + -2  "), ["1", "2", "-2", "1 + -2"]);
+        assert_eq!(spans("--x // c"), ["x", "-x", "--x"]);
+        assert_eq!(spans("-a.b  + c"), ["a", "a.b", "-a.b", "c", "-a.b  + c"]);
+
+        // and in a template, where the source goes on after the expression
+        let t = crate::template::Template::parse("a ${ -x // note\n } b ${!y }").unwrap();
+        let texts: Vec<_> = t
+            .segments()
+            .iter()
+            .filter_map(|s| match s {
+                crate::template::Segment::Expression { expr, .. } => Some(expr.as_str()),
+                crate::template::Segment::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, ["-x", "!y"]);
+    }
 }

@@ -34,11 +34,18 @@ use crate::types::value::Value;
 /// assert!(Template::parse("Hello ${name").is_err());
 /// assert_eq!(Template::parse("$${not an expression}").unwrap().as_literal(), Some("${not an expression}"));
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Template {
     /// Shared with every expression in `segments`.
     source: Arc<str>,
     segments: Vec<Segment>,
+}
+
+/// Templates are equal when their sources are: the source decides the segments.
+impl PartialEq for Template {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
 }
 
 /// One piece of a [`Template`].
