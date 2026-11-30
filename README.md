@@ -10,7 +10,7 @@ A small expression language for Rust programs: variables, function calls, simple
 - Parse once, evaluate many times; parsed expressions are `Send + Sync` and cheap to clone
 - Errors point at the failing part of the source, with line, column and a caret snippet
 - Pluggable coercion rules (truthiness, what counts as a number)
-- Bounded nesting depth, and evaluation that doesn't recurse, however deeply an expression nests
+- Parsing, evaluation and disposal that don't recurse, so deeply nested input needs no extra native stack; nesting depth is bounded by a configurable limit
 
 The language reference and full API are in the [crate documentation](https://docs.rs/simple-expressions).
 
@@ -93,7 +93,3 @@ x > 2 && !done       // comparison and logic
 user.name.length     // members, indexing and calls chain
 items.join(", ")     // built-in members on strings, lists and dicts
 ```
-
-## Cargo features
-
-- `stack-guard`: native stack probing while parsing, for targets where pest doesn't do it by default (such as musl and windows-gnu).

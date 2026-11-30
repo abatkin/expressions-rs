@@ -1001,8 +1001,8 @@ mod tests {
             }
         }
 
-        /// Builds nodes directly: the parser cannot produce anything this deep.
-        /// Spans all cover the whole (made-up) source.
+        /// Builds nodes directly, to reach shapes and depths without a source to
+        /// parse. Spans all cover the whole (made-up) source.
         struct Nodes(Vec<Node>);
 
         impl Nodes {
@@ -1364,8 +1364,8 @@ mod tests {
         (location.line, location.column, location.offset)
     }
 
-    /// An interpolated expression is parsed from a slice starting mid-string, so
-    /// its positions have to be shifted back onto the input the caller passed.
+    /// An interpolated expression starts mid-string, so its positions are
+    /// offsets into the whole input the caller passed.
     #[test]
     fn interpolation_errors_point_into_the_original_input() {
         // ...........................0123456789012345678
@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     /// The shift is a byte offset, so the line has to be recounted rather than
-    /// having the offset added to the column pest reported.
+    /// having the offset added to a column within the interpolation.
     #[test]
     fn interpolation_errors_survive_earlier_lines() {
         assert_eq!(interpolation_failure("line one\nline two ${1 + + }\n"), (2, 16, 24));

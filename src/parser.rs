@@ -1,73 +1,22 @@
-use crate::types::error::{Error, ErrorKind, Result};
+//! Turns source text into an [`Expression`].
+//!
+//! The parser does not recurse. A lexer produces tokens on demand, and the
+//! parser keeps the constructs it has opened but not yet closed (brackets,
+//! operands with pending operators, runs of binary operators) on a stack of its
+//! own, on the heap. So the native stack it needs does not grow with how deeply
+//! the input nests; [`ParseOptions::max_depth`] bounds the work and memory a
+//! deep input costs, not the native stack.
+
+mod lexer;
+
+use crate::types::error::{Error, Result};
 use crate::types::expression::{BinaryOp, Expression, Node, NodeId, NodeKind, UnaryOp};
-use crate::types::primitive::Primitive;
-use pest::Parser;
-use pest::error::{Error as PestError, ErrorVariant, InputLocation};
-use pest::iterators::{Pair, Pairs};
+use lexer::{Lexer, Tok, Token, parse_error};
 use std::ops::Range;
 use std::sync::Arc;
 
-#[derive(pest_derive::Parser)]
-#[grammar = "expr.pest"]
-struct InnerParser;
-
-/// Where the fragment being parsed sits inside the text the user actually wrote.
-///
-/// An interpolated expression is parsed from a slice starting mid-string, so pest
-/// reports positions relative to that slice. Carrying the whole input alongside
-/// the slice's byte offset lets errors be re-anchored onto what the user typed.
-#[derive(Clone, Copy)]
-struct Origin<'a> {
-    input: &'a str,
-    offset: usize,
-}
-
-impl<'a> Origin<'a> {
-    /// The fragment begins at byte `offset` within `input`.
-    fn fragment(input: &'a str, offset: usize) -> Self {
-        Self { input, offset }
-    }
-
-    /// The fragment itself -- what gets handed to pest.
-    fn text(&self) -> &'a str {
-        &self.input[self.offset..]
-    }
-
-    /// Re-anchor a pest parse failure onto the whole input.
-    fn convert(&self, err: PestError<Rule>) -> Error {
-        match err.location {
-            InputLocation::Pos(p) => self.build(err.variant, p, None),
-            InputLocation::Span((s, e)) => self.build(err.variant, s, Some(e)),
-        }
-    }
-
-    /// A parse failure we detect ourselves rather than one pest reports, covering
-    /// the whole of `pair`.
-    fn at_pair(&self, pair: &Pair<Rule>, message: String) -> Error {
-        let span = pair.as_span();
-        self.build(ErrorVariant::CustomError { message }, span.start(), Some(span.end()))
-    }
-
-    /// As [`Origin::at_pair`], for a single position within the fragment.
-    fn at(&self, start: usize, message: String) -> Error {
-        self.build(ErrorVariant::CustomError { message }, start, None)
-    }
-
-    /// Positions arrive relative to the fragment; shift them onto the whole
-    /// input, so the line, column and snippet are those of the line the user
-    /// wrote rather than of the fragment.
-    fn build(&self, variant: ErrorVariant<Rule>, start: usize, end: Option<usize>) -> Error {
-        // A String, not the Rule: the grammar stays an implementation detail, so
-        // renaming a rule is not a breaking change for callers.
-        let message = variant.message().into_owned();
-        let start = self.offset + start;
-        let end = end.map_or(start, |end| self.offset + end);
-        Error::from(ErrorKind::Parse(message)).located(self.input, start..end)
-    }
-}
-
 /// How deeply an expression may nest, unless [`ParseOptions`] says otherwise.
-pub const DEFAULT_MAX_DEPTH: usize = 64;
+pub const DEFAULT_MAX_DEPTH: usize = 256;
 
 /// Limits applied while parsing an expression or a template.
 ///
@@ -87,20 +36,12 @@ pub struct ParseOptions {
     /// one precedence level adds one to its deepest operand. For example,
     /// `a + b - c` has depth two and `a + b * c` has depth three.
     /// Each unary or postfix operation, list, dictionary, and pair of
-    /// parentheses adds one level. Parsing fails with [`ErrorKind::Parse`]
+    /// parentheses adds one level. Parsing fails with [`ErrorKind::Parse`](crate::types::error::ErrorKind::Parse)
     /// at the first point past the limit.
     ///
-    /// Parsing recurses once per level, so the limit keeps deep input from
-    /// overflowing the stack. (Evaluating and dropping a parsed [`Expression`]
-    /// do not recurse.) The default fits a 2 MiB thread in a debug build. Raise
-    /// it only on threads with the stack to match.
-    ///
-    /// pest matches brackets before this limit is checked, so for brackets
-    /// nested far past it the error comes from pest's own stack guard ("stack
-    /// limit reached"). That guard is automatic only on the x86_64 and aarch64
-    /// `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets.
-    /// Elsewhere, enable this crate's `stack-guard` feature or bound the
-    /// input's length.
+    /// Parsing, evaluating and dropping an [`Expression`] do not recurse, so the
+    /// native stack they need does not depend on this limit. What it bounds is
+    /// the memory and time a deeply nested input costs to parse.
     pub max_depth: usize,
 }
 
@@ -125,375 +66,501 @@ pub fn parse_expression(input: &str) -> Result<Expression> {
 
 /// As [`parse_expression`], with the given limits.
 pub fn parse_expression_with(input: &str, options: &ParseOptions) -> Result<Expression> {
-    parse_internal(&Arc::from(input), 0, Rule::program, options).map(|r| r.0)
+    parse_internal(&Arc::from(input), 0, Rule::Program, options).map(|r| r.0)
+}
+
+/// What [`parse_internal`] parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// One expression, then the end of the source.
+    Program,
+    /// The inside of a `${...}`: one expression, then the `}` that closes it. A
+    /// comment in it also ends at a `}`, so it cannot swallow the delimiter.
+    DelimitedExpr,
 }
 
 /// Parses the expression starting at byte `offset` of `source`. Returns it with
-/// how far past `offset` the parse consumed. Its spans are offsets into the
-/// whole of `source`, which it shares.
+/// how far past `offset` the parse consumed (for [`Rule::DelimitedExpr`],
+/// through the closing `}`). Its spans, and the positions of any error, are
+/// offsets into the whole of `source`, which it shares.
 pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, options: &ParseOptions) -> Result<(Expression, usize)> {
-    let origin = Origin::fragment(source, offset);
-    let mut pairs = InnerParser::parse(rule, origin.text()).map_err(|e| origin.convert(e))?;
-    let pair = pairs.next().expect("program always produces one pair");
-
-    debug_assert_eq!(pair.as_rule(), rule);
-    let end_pos = pair.as_span().end_pos().pos();
-    let expr_pair = pair.into_inner().next().expect("program contains expr");
-    let mut builder = Builder {
-        origin,
+    let delimited = rule == Rule::DelimitedExpr;
+    let mut parser = Parser {
+        lexer: Lexer::new(source, offset, delimited),
         max_depth: options.max_depth,
         nodes: Vec::new(),
+        frames: Vec::new(),
     };
-    let (root, _) = builder.expr(expr_pair, 0)?;
-    debug_assert_eq!(root, builder.nodes.len() - 1, "the root is the last node");
-    Ok((Expression::from_nodes(source.clone(), builder.nodes), end_pos))
+    let end = parser.run()?;
+    debug_assert!(parser.frames.is_empty());
+    Ok((Expression::from_nodes(source.clone(), parser.nodes), end - offset))
 }
 
-fn precedence(rule: Rule) -> u8 {
-    match rule {
-        Rule::op_or => 1,
-        Rule::op_and => 2,
-        Rule::op_eq => 3,
-        Rule::op_cmp => 4,
-        Rule::op_add => 5,
-        Rule::op_mul => 6,
-        Rule::op_pow => 7,
-        _ => unreachable!("expected a binary operator"),
-    }
+/// The precedence of `^`, the tightest-binding binary operator.
+const POWER: u8 = 7;
+
+/// `tok` as a binary operator: the operation (`None` for `^`) and its precedence,
+/// higher binding tighter.
+fn binary_operator(tok: Tok) -> Option<(Option<BinaryOp>, u8)> {
+    Some(match tok {
+        Tok::OrOr => (Some(BinaryOp::Or), 1),
+        Tok::AndAnd => (Some(BinaryOp::And), 2),
+        Tok::EqEq => (Some(BinaryOp::Eq), 3),
+        Tok::NotEq => (Some(BinaryOp::Ne), 3),
+        Tok::Lt => (Some(BinaryOp::Lt), 4),
+        Tok::Le => (Some(BinaryOp::Le), 4),
+        Tok::Gt => (Some(BinaryOp::Gt), 4),
+        Tok::Ge => (Some(BinaryOp::Ge), 4),
+        Tok::Plus => (Some(BinaryOp::Add), 5),
+        Tok::Minus => (Some(BinaryOp::Sub), 5),
+        Tok::Star => (Some(BinaryOp::Mul), 6),
+        Tok::Slash => (Some(BinaryOp::Div), 6),
+        Tok::Percent => (Some(BinaryOp::Mod), 6),
+        Tok::Caret => (None, POWER),
+        _ => return None,
+    })
 }
 
 /// A node and its depth, counted as [`ParseOptions::max_depth`] counts it.
 type Built = (NodeId, usize);
 
-/// Turns pest's parse tree into an [`Expression`]'s nodes, enforcing the depth
-/// limit. Each node is pushed after its children, so the last one is the root.
-///
-/// Each method takes `outer`, how many levels are known to enclose its pair, and
-/// returns the depth of what it built. `outer` is a lower bound -- an operand
-/// cannot know how many operators will end up above it -- so `outer + depth`
-/// never overstates the true depth, which makes checking it at every node safe;
-/// at the root `outer` is 0 and the check is exact. Checking on the way down as
-/// well is what bounds this code's own recursion: a nested bracket is refused as
-/// soon as it is entered, not after recursing to the bottom of it.
-struct Builder<'a> {
-    origin: Origin<'a>,
-    max_depth: usize,
-    nodes: Vec<Node>,
+/// A run of binary operators at one precedence, still being parsed: it is
+/// waiting for the operand after `pending`.
+struct Run {
+    level: u8,
+    /// How many levels are known to enclose the run; see [`Parser`].
+    outer: usize,
+    /// Where `first` starts.
+    start: usize,
+    first: NodeId,
+    rest: Vec<(Option<BinaryOp>, Range<usize>, NodeId)>,
+    /// The run's depth so far.
+    depth: usize,
+    pending: (Option<BinaryOp>, Range<usize>),
 }
 
-impl Builder<'_> {
-    /// Fails, at `pair`, if something `depth` levels deep would exceed the limit.
-    fn check(&self, depth: usize, pair: &Pair<Rule>) -> Result<()> {
+/// Something opened but not yet closed.
+enum Frame {
+    /// An expression, with its open runs of operators, loosest first. Each run
+    /// after the first is part of the operand the one before it is waiting for.
+    Expr { outer: usize, runs: Vec<Run> },
+    /// An operand: unary operators, then a primary (a literal, variable or
+    /// bracketed expression) and any postfix operations on it. The primary is
+    /// `unary.len()` levels deeper than `outer`. `start` is where the primary
+    /// starts.
+    Operand { outer: usize, unary: Vec<(UnaryOp, usize)>, start: usize },
+    /// `(`, waiting for its expression.
+    Group { start: usize },
+    /// `[`, with the elements so far and the deepest of them. `inner` is how
+    /// many levels enclose each element.
+    List { start: usize, inner: usize, items: Vec<NodeId>, depth: usize },
+    /// `{`, as for [`Frame::List`]. `key` is set once an entry's key is parsed
+    /// and its value is awaited.
+    Dict {
+        start: usize,
+        inner: usize,
+        items: Vec<(NodeId, NodeId)>,
+        key: Option<NodeId>,
+        depth: usize,
+    },
+    /// A call's arguments. `inner` is how many levels enclose each argument;
+    /// `depth` is the larger of the callee's and the arguments' so far.
+    Call { callee: NodeId, start: usize, inner: usize, depth: usize, args: Vec<NodeId> },
+    /// An index expression; `depth` is the indexed object's.
+    Index { object: NodeId, start: usize, depth: usize },
+}
+
+/// What the parser does next.
+enum Step {
+    /// Start an expression this many levels deep.
+    Expr(usize),
+    /// Start an operand this many levels deep.
+    Operand(usize),
+    /// Hand a finished node to the frame on top of the stack.
+    Value(Built),
+}
+
+/// Builds an [`Expression`]'s nodes from the tokens, enforcing the depth limit.
+/// Each node is pushed after its children, so the last one is the root.
+///
+/// Each construct is parsed knowing `outer`, how many levels are known to
+/// enclose it, and finishes knowing its own depth. `outer` is a lower bound --
+/// an operand cannot know how many operators will end up above it -- so
+/// `outer + depth` never overstates the true depth, which makes checking it at
+/// every node safe; at the root `outer` is 0 and the check is exact. Checking on
+/// the way down as well is what bounds the parser's memory: a nested bracket is
+/// refused as soon as it is entered, not after reading to the bottom of it.
+struct Parser<'a> {
+    lexer: Lexer<'a>,
+    max_depth: usize,
+    nodes: Vec<Node>,
+    frames: Vec<Frame>,
+}
+
+impl Parser<'_> {
+    /// Parses the whole expression, returning the offset just past its end.
+    fn run(&mut self) -> Result<usize> {
+        let mut step = Step::Expr(0);
+        loop {
+            step = match step {
+                Step::Expr(outer) => self.begin_expr(outer)?,
+                Step::Operand(outer) => self.begin_operand(outer)?,
+                Step::Value(value) => match self.frames.pop() {
+                    Some(frame) => self.resume(frame, value)?,
+                    None => return self.finish(),
+                },
+            };
+        }
+    }
+
+    /// After the root expression: the end of the source, or the `}` closing an
+    /// interpolation.
+    fn finish(&mut self) -> Result<usize> {
+        let token = self.lexer.next()?;
+        match (self.lexer.delimited(), token.tok) {
+            (false, Tok::End) | (true, Tok::RBrace) => Ok(token.end),
+            (false, _) => Err(self.expected("an operator or the end of the expression", token)),
+            (true, _) => Err(self.expected("an operator or '}'", token)),
+        }
+    }
+
+    /// Fails, at `at`, if something `depth` levels deep would exceed the limit.
+    fn check(&self, depth: usize, at: usize) -> Result<()> {
         if depth > self.max_depth {
             let message = format!("expression is nested too deeply (the limit is {} levels)", self.max_depth);
-            return Err(self.origin.at(pair.as_span().start(), message));
+            return Err(parse_error(self.lexer.source(), at..at, message));
         }
         Ok(())
     }
 
-    /// Adds a node covering bytes `start..end` of the fragment.
-    fn push(&mut self, kind: NodeKind, start: usize, end: usize) -> NodeId {
-        let offset = self.origin.offset;
-        self.nodes.push(Node { kind, span: offset + start..offset + end });
+    /// A syntax error at `found`, which is not one of `what`.
+    fn expected(&self, what: &str, found: Token) -> Error {
+        let found_text = match found.tok {
+            Tok::End => "the end of the input".to_string(),
+            Tok::Int | Tok::Float => "a number".to_string(),
+            Tok::Str => "a string".to_string(),
+            _ => format!("'{}'", self.lexer.text(found)),
+        };
+        parse_error(self.lexer.source(), found.span(), format!("expected {}, found {}", what, found_text))
+    }
+
+    /// The next token, which must be `tok`.
+    fn expect(&mut self, tok: Tok, what: &str) -> Result<Token> {
+        let token = self.lexer.next()?;
+        if token.tok != tok {
+            return Err(self.expected(what, token));
+        }
+        Ok(token)
+    }
+
+    /// Consumes the next token if it is `tok`.
+    fn eat(&mut self, tok: Tok) -> Result<Option<Token>> {
+        let token = self.lexer.peek()?;
+        Ok((token.tok == tok).then(|| self.lexer.next().expect("already peeked")))
+    }
+
+    fn push(&mut self, kind: NodeKind, span: Range<usize>) -> NodeId {
+        self.nodes.push(Node { kind, span });
         self.nodes.len() - 1
     }
 
-    /// Adds a node covering the whole of `pair`.
-    fn push_pair(&mut self, kind: NodeKind, pair: &Pair<Rule>) -> NodeId {
-        let span = pair.as_span();
-        self.push(kind, span.start(), span.end())
+    fn end_of(&self, id: NodeId) -> usize {
+        self.nodes[id].span.end
     }
 
-    /// Where `pair` is in the whole source.
-    fn span_of(&self, pair: &Pair<Rule>) -> Range<usize> {
-        let span = pair.as_span();
-        self.origin.offset + span.start()..self.origin.offset + span.end()
-    }
-
-    /// Where `id` starts and ends in the fragment.
-    fn bounds(&self, id: NodeId) -> (usize, usize) {
-        let span = &self.nodes[id].span;
-        (span.start - self.origin.offset, span.end - self.origin.offset)
-    }
-
-    fn expr(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
-        if pair.as_rule() != Rule::expr {
-            return Err(ErrorKind::InternalParserError(format!("expected expr, got: {:?}", pair)).into());
+    fn begin_expr(&mut self, outer: usize) -> Result<Step> {
+        let token = self.lexer.peek()?;
+        if !token.tok.starts_operand() {
+            return Err(self.expected("an expression", token));
         }
-        self.check(outer + 1, &pair)?;
-        let mut pairs = pair.into_inner();
-        // Built at `outer`, a lower bound: it may yet end up beneath an operator.
-        let mut left = self.unary(pairs.next().expect("first operand"), outer)?;
-        while let Some(op) = pairs.peek() {
-            left = self.binary_group(left, &mut pairs, precedence(op.as_rule()), outer)?;
-        }
-        Ok(left)
+        self.check(outer + 1, token.start)?;
+        self.frames.push(Frame::Expr { outer, runs: Vec::new() });
+        Ok(Step::Operand(outer))
     }
 
-    /// Precedence climbing: consumes every operator at `level` that follows
-    /// `first`, folding any tighter-binding run into its right operand. Recursion
-    /// only climbs to tighter levels, so it is at most seven deep.
-    fn binary_group(&mut self, (first, first_depth): Built, pairs: &mut Pairs<Rule>, level: u8, outer: usize) -> Result<Built> {
-        let mut depth = first_depth + 1;
-        // Refuse at the first operator, before building anything to its right.
-        self.check(outer + depth, &pairs.peek().expect("an operator at `level`"))?;
-        let mut rest = Vec::new();
-        while let Some(op) = pairs.peek() {
-            if precedence(op.as_rule()) != level {
-                break;
-            }
-            pairs.next();
-            let mut right = self.unary(pairs.next().expect("right operand"), outer + 1)?;
-            while let Some(next) = pairs.peek() {
-                let next_level = precedence(next.as_rule());
-                if next_level <= level {
-                    break;
-                }
-                right = self.binary_group(right, pairs, next_level, outer + 1)?;
-            }
-            depth = depth.max(right.1 + 1);
-            self.check(outer + depth, &op)?;
-            rest.push((op, right.0));
-        }
-
-        let start = self.bounds(first).0;
-        let end = self.bounds(rest.last().expect("at least one operator").1).1;
-        let kind = if level == precedence(Rule::op_pow) {
-            let rest = rest.into_iter().map(|(op, operand)| (self.span_of(&op), operand)).collect();
-            NodeKind::Power { first, rest }
-        } else {
-            let rest = rest.into_iter().map(|(op, operand)| Ok((binary_op(&op)?, self.span_of(&op), operand))).collect::<Result<_>>()?;
-            NodeKind::Binary { first, rest }
-        };
-        Ok((self.push(kind, start, end), depth))
-    }
-
-    fn unary(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
-        if pair.as_rule() != Rule::unary {
-            return self.postfix(pair, outer);
-        }
-        let at = pair.clone();
-        // Each operator with where it starts.
-        let mut ops: Vec<(UnaryOp, usize)> = Vec::new();
-        let mut inner = pair.into_inner();
-        // Collect zero or more unary_op then the postfix expression
-        while let Some(next) = inner.peek() {
-            if !matches!(next.as_rule(), Rule::unary_op) {
-                break;
-            }
-            let op_pair = inner.next().unwrap();
-            let start = op_pair.as_span().start();
-            let op_inner = op_pair.into_inner().next().unwrap();
-            let op = match op_inner.as_rule() {
-                Rule::not_op => UnaryOp::Not,
-                Rule::neg_op => UnaryOp::Neg,
-                r => {
-                    return Err(ErrorKind::InternalParserError(format!("unexpected unary op: {:?}", r)).into());
-                }
+    fn begin_operand(&mut self, outer: usize) -> Result<Step> {
+        let mut unary = Vec::new();
+        let mut token = self.lexer.next()?;
+        loop {
+            let op = match token.tok {
+                Tok::Bang => UnaryOp::Not,
+                Tok::Minus => UnaryOp::Neg,
+                _ => break,
             };
-            ops.push((op, start));
+            // Refuse at the operator that leaves no room for a primary beneath it,
+            // before reading any further.
+            self.check(outer + unary.len() + 2, token.start)?;
+            unary.push((op, token.start));
+            token = self.lexer.next()?;
         }
-        let post = inner.next().expect("unary must end with postfix");
-        // The operand is beneath every operator.
-        let (mut operand, depth) = self.postfix(post, outer + ops.len())?;
-        let depth = depth + ops.len();
-        self.check(outer + depth, &at)?;
-        // Ends where the operand does: the `unary` pair can run on over
-        // trailing whitespace and comments.
-        let end = self.bounds(operand).1;
-        for (op, start) in ops.into_iter().rev() {
-            operand = self.push(NodeKind::Unary { op, operand }, start, end);
+        if !token.tok.starts_primary() {
+            return Err(self.expected("an expression", token));
         }
-        Ok((operand, depth))
+        // The primary is beneath every unary operator.
+        let primary_outer = outer + unary.len();
+        self.check(primary_outer + 1, token.start)?;
+        let start = token.start;
+        self.frames.push(Frame::Operand { outer, unary, start });
+        let inner = primary_outer + 1;
+
+        let leaf = |parser: &mut Self, kind| Ok(Step::Value((parser.push(kind, token.span()), 1)));
+        match token.tok {
+            Tok::Int | Tok::Float | Tok::Str | Tok::True | Tok::False => {
+                let value = self.lexer.literal(token)?;
+                leaf(self, NodeKind::Literal(value))
+            }
+            Tok::Ident => {
+                let name = self.lexer.text(token).into();
+                leaf(self, NodeKind::Var(name))
+            }
+            Tok::LParen => {
+                self.frames.push(Frame::Group { start });
+                Ok(Step::Expr(inner))
+            }
+            Tok::LBracket => match self.eat(Tok::RBracket)? {
+                Some(close) => Ok(Step::Value((self.push(NodeKind::List(Box::new([])), start..close.end), 1))),
+                None => {
+                    self.frames.push(Frame::List { start, inner, items: Vec::new(), depth: 0 });
+                    Ok(Step::Expr(inner))
+                }
+            },
+            Tok::LBrace => match self.eat(Tok::RBrace)? {
+                Some(close) => Ok(Step::Value((self.push(NodeKind::Dict(Box::new([])), start..close.end), 1))),
+                None => {
+                    self.frames.push(Frame::Dict {
+                        start,
+                        inner,
+                        items: Vec::new(),
+                        key: None,
+                        depth: 0,
+                    });
+                    Ok(Step::Expr(inner))
+                }
+            },
+            _ => unreachable!("checked by starts_primary"),
+        }
     }
 
-    fn postfix(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
-        if pair.as_rule() != Rule::postfix {
-            return self.primary(pair, outer);
+    /// Hands `value`, just finished, to `frame`, which was on top of the stack.
+    /// A frame still open afterwards is pushed back.
+    fn resume(&mut self, frame: Frame, value: Built) -> Result<Step> {
+        match frame {
+            Frame::Expr { outer, runs } => self.infix(outer, runs, value),
+            Frame::Operand { outer, unary, start } => self.postfix(outer, unary, start, value),
+            Frame::Group { start } => {
+                let close = self.expect(Tok::RParen, "an operator or ')'")?;
+                Ok(Step::Value((self.push(NodeKind::Group(value.0), start..close.end), value.1 + 1)))
+            }
+            Frame::List { start, inner, mut items, depth } => {
+                items.push(value.0);
+                let depth = depth.max(value.1);
+                match self.separator(Tok::RBracket, true, "an operator, ',' or ']'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::List(items.into()), start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::List { start, inner, items, depth });
+                        Ok(Step::Expr(inner))
+                    }
+                }
+            }
+            Frame::Dict { start, inner, mut items, key, depth } => {
+                let depth = depth.max(value.1);
+                let Some(key) = key else {
+                    self.expect(Tok::Colon, "an operator or ':'")?;
+                    self.frames.push(Frame::Dict {
+                        start,
+                        inner,
+                        items,
+                        key: Some(value.0),
+                        depth,
+                    });
+                    return Ok(Step::Expr(inner));
+                };
+                items.push((key, value.0));
+                match self.separator(Tok::RBrace, true, "an operator, ',' or '}'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::Dict(items.into()), start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::Dict { start, inner, items, key: None, depth });
+                        Ok(Step::Expr(inner))
+                    }
+                }
+            }
+            // The call and the index were checked against the limit at their
+            // opening bracket, and their contents one level beneath it, so the
+            // finished node is within it.
+            Frame::Call { callee, start, inner, depth, mut args } => {
+                args.push(value.0);
+                let depth = depth.max(value.1);
+                match self.separator(Tok::RParen, false, "an operator, ',' or ')'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::Call { callee, args: args.into() }, start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::Call { callee, start, inner, depth, args });
+                        Ok(Step::Expr(inner))
+                    }
+                }
+            }
+            Frame::Index { object, start, depth } => {
+                let close = self.expect(Tok::RBracket, "an operator or ']'")?;
+                let index = self.push(NodeKind::Index { object, index: value.0 }, start..close.end);
+                Ok(Step::Value((index, depth.max(value.1) + 1)))
+            }
         }
-        let start = pair.as_span().start();
-        let mut inner = pair.into_inner();
-        let (mut expr, mut depth) = self.primary(inner.next().expect("postfix starts with primary"), outer)?;
+    }
+
+    /// After an item of a bracketed sequence: the closing `close` if the
+    /// sequence ends there, or `None` if another item follows a comma.
+    /// `trailing` allows a comma just before `close`.
+    fn separator(&mut self, close: Tok, trailing: bool, what: &str) -> Result<Option<Token>> {
+        let token = self.lexer.next()?;
+        match token.tok {
+            Tok::Comma if trailing => self.eat(close),
+            Tok::Comma => Ok(None),
+            tok if tok == close => Ok(Some(token)),
+            _ => Err(self.expected(what, token)),
+        }
+    }
+
+    /// `value` is the operand's primary, or its last postfix operation: applies
+    /// any further postfix operations, then the unary operators.
+    fn postfix(&mut self, outer: usize, unary: Vec<(UnaryOp, usize)>, start: usize, (mut node, mut depth): Built) -> Result<Step> {
+        let primary_outer = outer + unary.len();
         // Each operation wraps everything to its left, one level above the deeper
         // of that and its own arguments.
-        for op in inner {
-            let at = op.clone();
-            let end = op.as_span().end();
-            let kind = match op.as_rule() {
-                Rule::call => {
-                    let (args, args_depth) = self.exprs(op.into_inner(), outer + 1)?;
-                    depth = depth.max(args_depth);
-                    NodeKind::Call { callee: expr, args: args.into() }
+        loop {
+            let token = self.lexer.peek()?;
+            match token.tok {
+                Tok::Dot | Tok::LParen | Tok::LBracket => {
+                    // Refuse at the operation, before reading its member or contents.
+                    self.check(primary_outer + depth + 1, token.start)?;
+                    self.lexer.next()?;
                 }
-                Rule::index => {
-                    let (index, index_depth) = self.expr(op.into_inner().next().expect("index inner expr"), outer + 1)?;
-                    depth = depth.max(index_depth);
-                    NodeKind::Index { object: expr, index }
-                }
-                Rule::property => {
-                    let field = op.into_inner().next().expect("property ident").as_str().into();
-                    NodeKind::Member { object: expr, field }
-                }
-                r => {
-                    return Err(ErrorKind::InternalParserError(format!("unexpected postfix op: {:?}", r)).into());
-                }
-            };
-            expr = self.push(kind, start, end);
-            depth += 1;
-            self.check(outer + depth, &at)?;
-        }
-        Ok((expr, depth))
-    }
-
-    fn primary(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
-        self.check(outer + 1, &pair)?;
-        let origin = self.origin;
-        match pair.as_rule() {
-            Rule::primary => self.primary(pair.into_inner().next().unwrap(), outer),
-            // Parentheses count as a level: pest recurses through them like any
-            // other bracket, so a limit that skipped them would leave `((((…))))`
-            // to pest's stack guard.
-            Rule::parens => {
-                let at = pair.clone();
-                let (inner, depth) = self.expr(pair.into_inner().next().unwrap(), outer + 1)?;
-                Ok((self.push_pair(NodeKind::Group(inner), &at), depth + 1))
-            }
-            Rule::ident => Ok((self.push_pair(NodeKind::Var(pair.as_str().into()), &pair), 1)),
-            Rule::number => {
-                let literal = parse_number(&pair, origin)?;
-                Ok((self.push_pair(NodeKind::Literal(literal), &pair), 1))
-            }
-            Rule::boolean => {
-                let val = matches!(pair.clone().into_inner().next().unwrap().as_rule(), Rule::true_kw);
-                Ok((self.push_pair(NodeKind::Literal(Primitive::Bool(val)), &pair), 1))
-            }
-            Rule::string => {
-                let s = unescape_string(&pair, origin)?;
-                Ok((self.push_pair(NodeKind::Literal(Primitive::Str(s)), &pair), 1))
-            }
-            Rule::list => {
-                let at = pair.clone();
-                let (elems, depth) = self.exprs(pair.into_inner(), outer + 1)?;
-                Ok((self.push_pair(NodeKind::List(elems.into()), &at), depth + 1))
-            }
-            Rule::dict => self.dict(pair, outer),
-            r => Err(ErrorKind::InternalParserError(format!("unexpected primary op: {:?}", r)).into()),
-        }
-    }
-
-    fn dict(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
-        let at = pair.clone();
-        let mut items = Vec::new();
-        let mut depth = 0;
-        for p in pair.into_inner().filter(|p| p.as_rule() == Rule::pair) {
-            let mut it = p.into_inner();
-            let (key, key_depth) = self.expr(it.next().expect("pair key"), outer + 1)?;
-            let (value, value_depth) = self.expr(it.next().expect("pair value"), outer + 1)?;
-            depth = depth.max(key_depth).max(value_depth);
-            items.push((key, value));
-        }
-        Ok((self.push_pair(NodeKind::Dict(items.into()), &at), depth + 1))
-    }
-
-    /// Builds every `expr` among `pairs`, skipping punctuation, each `outer` levels
-    /// deep. Returns them with the greatest of their depths (0 if there are none).
-    fn exprs<'i>(&mut self, pairs: impl Iterator<Item = Pair<'i, Rule>>, outer: usize) -> Result<(Vec<NodeId>, usize)> {
-        let mut exprs = Vec::new();
-        let mut depth = 0;
-        for p in pairs.filter(|p| p.as_rule() == Rule::expr) {
-            let (expr, expr_depth) = self.expr(p, outer)?;
-            depth = depth.max(expr_depth);
-            exprs.push(expr);
-        }
-        Ok((exprs, depth))
-    }
-}
-
-fn binary_op(op: &Pair<Rule>) -> Result<BinaryOp> {
-    Ok(match op.as_rule() {
-        Rule::op_or => BinaryOp::Or,
-        Rule::op_and => BinaryOp::And,
-        Rule::op_eq => {
-            if op.as_str() == "==" {
-                BinaryOp::Eq
-            } else {
-                BinaryOp::Ne
-            }
-        }
-        Rule::op_cmp => match op.as_str() {
-            "<=" => BinaryOp::Le,
-            ">=" => BinaryOp::Ge,
-            "<" => BinaryOp::Lt,
-            _ => BinaryOp::Gt,
-        },
-        Rule::op_add => {
-            if op.as_str() == "-" {
-                BinaryOp::Sub
-            } else {
-                BinaryOp::Add
-            }
-        }
-        Rule::op_mul => match op.as_str() {
-            "*" => BinaryOp::Mul,
-            "/" => BinaryOp::Div,
-            _ => BinaryOp::Mod,
-        },
-        r => return Err(ErrorKind::InternalParserError(format!("unexpected infix op: {:?}", r)).into()),
-    })
-}
-
-fn parse_number(pair: &Pair<Rule>, origin: Origin) -> Result<Primitive> {
-    let inner = pair.clone().into_inner().next().unwrap();
-    match inner.as_rule() {
-        Rule::int => {
-            let s = inner.as_str();
-            let v: i64 = s.parse().map_err(|_| origin.at_pair(&inner, format!("integer literal out of range for a 64-bit signed integer: {}", s)))?;
-            Ok(Primitive::Int(v))
-        }
-        Rule::float => {
-            let s = inner.as_str();
-            let v: f64 = s.parse().map_err(|_| origin.at_pair(&inner, format!("invalid float literal: {}", s)))?;
-            Ok(Primitive::Float(v))
-        }
-        r => Err(ErrorKind::InternalParserError(format!("unexpected number: {:?}", r)).into()),
-    }
-}
-
-fn unescape_string(pair: &Pair<Rule>, origin: Origin) -> Result<String> {
-    // The grammar guarantees matching single-byte quotes around the contents.
-    let src = pair.as_str();
-    let escape_char = src.chars().next().unwrap();
-    let inner = &src[1..src.len() - 1];
-    // Offsets from `char_indices` are into `inner`, so shift past the open quote to
-    // point at the backslash in the fragment.
-    let inner_start = pair.as_span().start() + 1;
-
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, '\\')) => out.push('\\'),
-                Some((_, next)) if next == escape_char => out.push(escape_char),
-                next => {
-                    let message = match next {
-                        Some((_, next)) => format!("unknown escape sequence: \\{}", next),
-                        None => "string literal ends in a trailing backslash".to_string(),
+                // `x.5` lexes as `x` then `.5`: say what the `.` needed.
+                Tok::Float if self.lexer.text(token).starts_with('.') => {
+                    let digits = Token {
+                        tok: Tok::Int,
+                        start: token.start + 1,
+                        end: token.end,
                     };
-                    return Err(origin.at(inner_start + i, message));
+                    return Err(self.expected("a member name", digits));
+                }
+                _ => break,
+            }
+            match token.tok {
+                Tok::Dot => {
+                    let name = self.lexer.next()?;
+                    // `true` and `false` are names here: nothing else could follow a `.`
+                    if !matches!(name.tok, Tok::Ident | Tok::True | Tok::False) {
+                        return Err(self.expected("a member name", name));
+                    }
+                    let field = self.lexer.text(name).into();
+                    node = self.push(NodeKind::Member { object: node, field }, start..name.end);
+                }
+                Tok::LParen => match self.eat(Tok::RParen)? {
+                    Some(close) => node = self.push(NodeKind::Call { callee: node, args: Box::new([]) }, start..close.end),
+                    None => {
+                        self.frames.push(Frame::Operand { outer, unary, start });
+                        let inner = primary_outer + 1;
+                        self.frames.push(Frame::Call {
+                            callee: node,
+                            start,
+                            inner,
+                            depth,
+                            args: Vec::new(),
+                        });
+                        return Ok(Step::Expr(inner));
+                    }
+                },
+                _ => {
+                    self.frames.push(Frame::Operand { outer, unary, start });
+                    self.frames.push(Frame::Index { object: node, start, depth });
+                    return Ok(Step::Expr(primary_outer + 1));
                 }
             }
-        } else {
-            out.push(c);
+            depth += 1;
         }
+
+        // Each unary node ends where the operand does, not after any trailing
+        // whitespace or comment. Within the limit already: the operand was
+        // checked at `primary_outer`, which counts the operators.
+        let end = self.end_of(node);
+        let depth = depth + unary.len();
+        for (op, op_start) in unary.into_iter().rev() {
+            node = self.push(NodeKind::Unary { op, operand: node }, op_start..end);
+        }
+        Ok(Step::Value((node, depth)))
     }
-    Ok(out)
+
+    /// `value` is an operand of the expression: either its first, or the one
+    /// the innermost open run is waiting for. Decides by the next token where it
+    /// belongs, by precedence climbing, closing every run that binds at least as
+    /// tightly as the next operator.
+    fn infix(&mut self, outer: usize, mut runs: Vec<Run>, mut value: Built) -> Result<Step> {
+        let token = self.lexer.peek()?;
+        let next = binary_operator(token.tok);
+        while let Some(run) = runs.last_mut() {
+            if let Some((_, level)) = next
+                && level > run.level
+            {
+                // `value` starts a tighter run, inside this one's operand.
+                break;
+            }
+            run.depth = run.depth.max(value.1 + 1);
+            self.check(run.outer + run.depth, run.pending.1.start)?;
+            let (op, span) = run.pending.clone();
+            run.rest.push((op, span, value.0));
+            if let Some((op, level)) = next
+                && level == run.level
+            {
+                self.lexer.next()?;
+                run.pending = (op, token.span());
+                let operand_outer = run.outer + 1;
+                self.frames.push(Frame::Expr { outer, runs });
+                return Ok(Step::Operand(operand_outer));
+            }
+            let run = runs.pop().expect("just looked at it");
+            value = self.close_run(run);
+        }
+
+        let Some((op, level)) = next else {
+            debug_assert!(runs.is_empty());
+            return Ok(Step::Value(value));
+        };
+        self.lexer.next()?;
+        // A run inside another's operand is a level beneath it.
+        let run_outer = runs.last().map_or(outer, |run| run.outer + 1);
+        let depth = value.1 + 1;
+        // Refuse at the operator, before reading anything to its right.
+        self.check(run_outer + depth, token.start)?;
+        runs.push(Run {
+            level,
+            outer: run_outer,
+            start: self.nodes[value.0].span.start,
+            first: value.0,
+            rest: Vec::new(),
+            depth,
+            pending: (op, token.span()),
+        });
+        self.frames.push(Frame::Expr { outer, runs });
+        Ok(Step::Operand(run_outer + 1))
+    }
+
+    fn close_run(&mut self, run: Run) -> Built {
+        let Run { level, start, first, rest, depth, .. } = run;
+        let end = self.end_of(rest.last().expect("at least one operator").2);
+        let kind = if level == POWER {
+            let rest = rest.into_iter().map(|(_, span, operand)| (span, operand)).collect();
+            NodeKind::Power { first, rest }
+        } else {
+            let rest = rest.into_iter().map(|(op, span, operand)| (op.expect("only `^` has no BinaryOp"), span, operand)).collect();
+            NodeKind::Binary { first, rest }
+        };
+        (self.push(kind, start..end), depth)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::error::ErrorKind;
     use crate::types::expression::tests::structure;
 
     /// The structure of `input`, parsed as an expression.
@@ -504,7 +571,7 @@ mod tests {
     #[test]
     fn test_interpolated_expr() {
         let input: Arc<str> = Arc::from("ab${123}x");
-        let (expr, idx) = parse_internal(&input, 4, Rule::delimited_expr, &ParseOptions::default()).unwrap();
+        let (expr, idx) = parse_internal(&input, 4, Rule::DelimitedExpr, &ParseOptions::default()).unwrap();
         assert_eq!(structure(&expr), "123");
         assert_eq!(idx, 4);
         // positions are in the whole input, which the expression shares
@@ -527,7 +594,7 @@ mod tests {
     fn parse_errors_carry_a_position() {
         let (line, column, offset, message) = parse_failure("1 + + ");
         assert_eq!((line, column, offset), (1, 5, 4));
-        assert_eq!(message, "expected unary");
+        assert_eq!(message, "expected an expression, found '+'");
     }
 
     /// The type renders its own prefix; the payload must not repeat it.
@@ -537,43 +604,77 @@ mod tests {
         assert_eq!(rendered.matches("parse error").count(), 1);
     }
 
-    /// The caret diagram is the useful part of a pest error, so it survives.
+    /// The snippet shows the line with a caret under the offending token.
     #[test]
     fn parse_errors_keep_the_caret_diagram() {
         let err = parse_expression("1 + + ").unwrap_err();
         assert_eq!(err.location().unwrap().snippet, "1 | 1 + + \n  |     ^");
-        assert_eq!(err.to_string(), "parse error: expected unary at line 1, column 5\n1 | 1 + + \n  |     ^");
+        assert_eq!(err.to_string(), "parse error: expected an expression, found '+' at line 1, column 5\n1 | 1 + + \n  |     ^");
+    }
+
+    /// A syntax error covers the token that was not expected, or is a single
+    /// point at the end of the input.
+    #[test]
+    fn syntax_errors_say_what_was_expected() {
+        for (input, span, message) in [
+            ("", 0..0, "expected an expression, found the end of the input"),
+            ("  // only a comment", 19..19, "expected an expression, found the end of the input"),
+            ("(1", 2..2, "expected an operator or ')', found the end of the input"),
+            ("[1 2]", 3..4, "expected an operator, ',' or ']', found a number"),
+            ("{'a' 1}", 5..6, "expected an operator or ':', found a number"),
+            ("{'a': 1 'b'}", 8..11, "expected an operator, ',' or '}', found a string"),
+            ("f(1 2)", 4..5, "expected an operator, ',' or ')', found a number"),
+            ("f(1,)", 4..5, "expected an expression, found ')'"),
+            ("x[1", 3..3, "expected an operator or ']', found the end of the input"),
+            ("1 )", 2..3, "expected an operator or the end of the expression, found ')'"),
+            ("x.5", 2..3, "expected a member name, found a number"),
+            ("x.(1)", 2..3, "expected a member name, found '('"),
+            ("1 = 2", 2..3, "unexpected character '='"),
+            ("a & b", 2..3, "unexpected character '&'"),
+            ("1 + é", 4..6, "unexpected character 'é'"),
+            ("'abc", 0..1, "unterminated string literal"),
+        ] {
+            let err = parse_expression(input).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Parse(message.to_string()), "input: {:?}", input);
+            assert_eq!(err.location().unwrap().span(), span, "input: {:?}", input);
+        }
+    }
+
+    /// Whitespace and comments may go between any two tokens, and none is needed
+    /// where the tokens are unambiguous.
+    #[test]
+    fn tokens_are_separated_by_optional_whitespace() {
+        for (input, expected) in [
+            ("1+-2", "(1 + (-2))"),
+            ("a--b", "(a - (-b))"),
+            ("- - 1", "(-(-1))"),
+            ("!x!=y", "((!x) != y)"),
+            ("a<=b", "(a <= b)"),
+            ("f (1) [0] . a", "f(1)[0].a"),
+            ("f\n// c\n(1)", "f(1)"),
+            ("[ 1 , 2 , ]", "[1, 2]"),
+            ("{ 'a' : 1 , }", r#"{"a": 1}"#),
+        ] {
+            assert_eq!(parsed(input), expected, "input: {:?}", input);
+        }
+    }
+
+    /// Only a word that is all of `true` or `false` is a boolean, and after a `.`
+    /// even those are member names.
+    #[test]
+    fn keywords_are_whole_words_and_may_be_member_names() {
+        assert_eq!(parsed("x.true"), "x.true");
+        assert_eq!(parsed("x.false.length"), "x.false.length");
+        assert_eq!(parsed("true_ || false"), "(true_ || false)");
+        assert_eq!(parsed("trueish && (true)"), "(trueish && group(true))");
+        // a boundary that is not part of a word still ends the literal
+        assert_eq!(parsed("true.length"), "true.length");
     }
 
     #[test]
     fn positions_count_lines_and_are_columns_within_them() {
         let (line, column, offset, _) = parse_failure("1 +\n2 * * 3");
         assert_eq!((line, column, offset), (2, 5, 8));
-    }
-
-    /// The grammar's `NEWLINE` is deliberately narrower than pest's builtin: it
-    /// omits the lone `\r`, which pest's position reporting does not count as a
-    /// line break. Accepting one would put the reported line out of step with the
-    /// line the parser is actually on.
-    #[test]
-    fn a_lone_carriage_return_is_not_whitespace() {
-        let (line, column, offset, _) = parse_failure("1 +\r2");
-        assert_eq!((line, column, offset), (1, 4, 3));
-
-        // And so does not end a comment, which runs to the end of the input.
-        assert!(parse_expression("1 + // c\r2").is_err());
-        assert!(parse_expression("1 + // c\r\n2").is_ok());
-        assert!(parse_expression("1 + // c\n2").is_ok());
-    }
-
-    /// Narrowing `NEWLINE` must not change what a string literal holds. A raw line
-    /// break inside one is matched by `string_char` (`string` is atomic, so
-    /// `WHITESPACE` never runs inside it), and `unescape_string` reads the raw span.
-    #[test]
-    fn raw_line_breaks_in_string_literals_are_preserved() {
-        for (input, expected) in [("'a\rb'", "a\rb"), ("'a\nb'", "a\nb")] {
-            assert_eq!(parsed(input), format!("{:?}", expected), "input: {:?}", input);
-        }
     }
 
     /// Both accepted terminators have to count, and both have to leave the reported
@@ -592,57 +693,6 @@ mod tests {
     fn rendered_diagram_splits_on_newlines() {
         let err = parse_expression("1 +\r\n2 * * 3").unwrap_err();
         assert_eq!(err.location().unwrap().snippet, "2 | 2 * * 3\n  |     ^");
-    }
-
-    /// A literal too large for an `i64` is a user error, not an internal one.
-    #[test]
-    fn integer_overflow_points_at_the_literal() {
-        let (line, column, _, message) = parse_failure("1 + 99999999999999999999");
-        assert_eq!((line, column), (1, 5));
-        assert!(message.starts_with("integer literal out of range"), "{}", message);
-    }
-
-    /// `primary` tries `boolean` before `ident`, so the boolean literals need a
-    /// trailing word boundary or every identifier starting with one of them is a
-    /// parse error.
-    #[test]
-    fn identifiers_may_start_with_a_boolean_literal() {
-        for name in ["trueish", "true_", "true1", "falsey", "false_value", "false2"] {
-            let expr = parse_expression(name).unwrap_or_else(|e| panic!("{:?}: {}", name, e));
-            assert!(matches!(&expr.node(expr.root()).kind, NodeKind::Var(v) if &**v == name), "input: {:?}", name);
-        }
-
-        // and the literals themselves still parse as literals
-        let literal = |src: &str| {
-            let expr = parse_expression(src).unwrap();
-            matches!(expr.node(expr.root()).kind, NodeKind::Literal(Primitive::Bool(_)))
-        };
-        assert!(literal("true"));
-        assert!(literal("false"));
-        assert_eq!(parsed("(true)"), "group(true)");
-
-        // a boundary that is not alphanumeric still ends the literal
-        assert_eq!(parsed("true.length"), "true.length");
-    }
-
-    #[test]
-    fn unknown_escape_points_at_the_backslash() {
-        let (line, column, offset, message) = parse_failure(r"'a\tb'");
-        assert_eq!((line, column, offset), (1, 3, 2));
-        assert_eq!(message, r"unknown escape sequence: \t");
-    }
-
-    #[test]
-    fn test_comments_in_string() {
-        assert_eq!(parsed("'a // not a comment'"), r#""a // not a comment""#);
-    }
-
-    /// Outside an interpolation there is no "}" to stop at, so a comment still runs
-    /// to the end of the line.
-    #[test]
-    fn top_level_comments_do_not_end_at_a_brace() {
-        assert_eq!(parsed("1 // a } b"), "1");
-        assert_eq!(parsed("{'a': 1 // }\n}"), parsed("{'a': 1}"));
     }
 
     /// Depth as `ParseOptions::max_depth` documents it: each input parses at
@@ -678,8 +728,8 @@ mod tests {
     }
 
     /// The error points into the part of the expression that goes past the limit:
-    /// the operator or postfix operation for a chain of them, otherwise the deepest
-    /// part.
+    /// the binary, unary or postfix operator for a chain of them, otherwise the
+    /// deepest part.
     #[test]
     fn too_deep_points_into_the_part_past_the_limit() {
         let shallow = ParseOptions::default().with_max_depth(3);
@@ -695,10 +745,28 @@ mod tests {
         // ....................012345678
         assert_eq!(failure("[[1]] ^ 2").0, 6);
         assert_eq!(failure("[[[1]]]").0, 3);
-        assert_eq!(failure("---1").0, 3);
+        // the operator that leaves no room for an operand beneath it
+        assert_eq!(failure("---1").0, 2);
         // ....................0123456
         assert_eq!(failure("x.a.b.c").0, 5);
         assert_eq!(failure("f(1)(2)(3)").0, 7);
+        assert_eq!(failure("x[0][1][2]").0, 7);
+    }
+
+    /// Past the limit, the parser stops at the operator that goes past it,
+    /// without reading what follows: a later syntax error is not reported.
+    #[test]
+    fn too_deep_is_refused_before_reading_further() {
+        let limit = ParseOptions::default().with_max_depth(2);
+        // ......................0123
+        for (input, offset) in [("!!\n@", 1), ("--- 1", 1), ("x.y(\n@)", 3), ("x.y[\n@]", 3), ("x.y.\n@", 3)] {
+            let err = parse_expression_with(input, &limit).unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::Parse(m) if m.contains("nested too deeply")), "{:?}: {:?}", input, err);
+            assert_eq!(err.location().unwrap().offset, offset, "input: {:?}", input);
+        }
+        // and within the limit, the same input is a syntax error
+        let roomy = ParseOptions::default().with_max_depth(4);
+        assert!(matches!(parse_expression_with("!!\n@", &roomy).unwrap_err().kind(), ErrorKind::Parse(m) if m == "unexpected character '@'"));
     }
 
     /// `a <= b` must stay `a <= b`, not become `b >= a`: operands are evaluated
