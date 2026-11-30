@@ -92,7 +92,19 @@ For one-off use, `evaluator::evaluate` and `evaluator::evaluate_interpolations` 
   - `evaluate_interpolations(...)` replaces each `${ ... }` with the value of the contained expression, rendered with `Display`. Example: "Hello ${1 + 2}" yields "Hello 3". A missing closing '}' is a parse error.
   - `$${` produces a literal `${`, so "$${x}" yields "${x}" (before 0.5.0 it yielded `$` followed by the value of `x`). Any other `$` is literal text.
   - `Template::parse(...)` parses once and reports syntax errors up front; the template can then be evaluated many times. `evaluate_rendered(...)` takes a closure that turns each value into text, e.g. to reject lists.
-  - Evaluation and rendering failures are `Error::InterpolationFailed`, which says which `${ ... }` failed.
+  - Evaluation failures are located at the failing subexpression inside the `${ ... }`, and rendering failures at the whole `${ ... }`, with positions in the template (see Errors).
+- Errors (library API)
+  - Parsing and evaluation return one `Error` type. Match on `err.kind()`, an `ErrorKind` such as `ResolveFailed(name)`, `TypeMismatch(..)` or `Parse(message)`.
+  - `err.location()` says where it failed, in the text that was parsed: for a template, the whole template. A `Location` has the byte `offset` (and `end`), the 1-based `line` and `column` (in characters), and a `snippet`: the source line with a caret under the failing text. `Display` shows all three:
+
+    ```text
+    unable to resolve variable: "missing" at line 2, column 5
+    2 | é ${missing}
+      |     ^^^^^^^
+    ```
+
+  - Runtime errors point at the operation that failed: an unresolved variable; the member, index or call whose lookup failed, including errors returned by host objects and functions; the operator token in a chain such as `a + b - c` or `a ^ b ^ c`; or a dictionary key that is not a string. Operands are evaluated before their operation's type checks, so a type error points at the operation, not at an operand.
+  - Host code (resolvers, objects, functions, render closures) returns errors without a location, e.g. `Err(ErrorKind::Custom("need 2 args".into()).into())`. The evaluator adds the location and keeps the kind and message. An error that already has a location keeps it.
 - Nesting limit (library API)
   - An expression may nest at most 64 levels deep by default. A literal or variable is one level. A run of binary operators at the same precedence adds one level to its deepest operand, regardless of length. For example, `a + b - c + d` has depth two, and `a + b * c` has depth three. Each unary operator, field access, index, call, list, dictionary, and pair of parentheses adds a level.
   - Deeper input is a parse error rather than a stack overflow that aborts the process. pest matches brackets before the limit is checked, though, so for brackets nested far past it the error comes from pest's own stack guard ("stack limit reached"). That guard is automatic only on the x86_64 and aarch64 `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets. Elsewhere, including musl Linux and windows-gnu, enable this crate's `stack-guard` feature or bound the input's length.

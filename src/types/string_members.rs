@@ -1,5 +1,5 @@
 use crate::types::coerce::Context;
-use crate::types::error::{Error, Result};
+use crate::types::error::{ErrorKind, Result};
 use crate::types::function;
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
@@ -26,7 +26,7 @@ pub fn get_string_member(value: &str, name: &str) -> Result<Value> {
                 if let Value::Primitive(Primitive::Str(s)) = arg {
                     Ok(Value::from(base.contains(s)))
                 } else {
-                    Err(Error::TypeMismatch("contains expects a string".into()))
+                    Err(ErrorKind::TypeMismatch("contains expects a string".into()).into())
                 }
             }))
         }
@@ -34,7 +34,7 @@ pub fn get_string_member(value: &str, name: &str) -> Result<Value> {
             let base = value.to_string();
             Ok(function::new(Rc::new(move |args: &[Value], _cx: &Context| {
                 if args.is_empty() || args.len() > 2 {
-                    return Err(Error::EvaluationFailed("expected 1 or 2 args".into()));
+                    return Err(ErrorKind::Custom("expected 1 or 2 args".into()).into());
                 }
                 // Collect chars for safe slicing
                 let chars: Vec<char> = base.chars().collect();
@@ -42,7 +42,7 @@ pub fn get_string_member(value: &str, name: &str) -> Result<Value> {
                 // start index
                 let start_i = match &args[0] {
                     Value::Primitive(Primitive::Int(i)) => *i,
-                    _ => return Err(Error::TypeMismatch("substring expects int start".into())),
+                    _ => return Err(ErrorKind::TypeMismatch("substring expects int start".into()).into()),
                 };
                 let mut start = if start_i < 0 { len + start_i } else { start_i };
                 if start < 0 {
@@ -59,7 +59,7 @@ pub fn get_string_member(value: &str, name: &str) -> Result<Value> {
                             let e = if *i < 0 { len + *i } else { *i };
                             end = e.max(0).min(len);
                         }
-                        _ => return Err(Error::TypeMismatch("substring expects int end".into())),
+                        _ => return Err(ErrorKind::TypeMismatch("substring expects int end".into()).into()),
                     }
                 }
                 if start > end {
@@ -72,9 +72,10 @@ pub fn get_string_member(value: &str, name: &str) -> Result<Value> {
                 Ok(Value::from(sub))
             })))
         }
-        _ => Err(Error::UnknownMember {
+        _ => Err(ErrorKind::UnknownMember {
             type_name: "string".into(),
             member: name.to_string(),
-        }),
+        }
+        .into()),
     }
 }

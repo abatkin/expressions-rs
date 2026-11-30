@@ -1,7 +1,7 @@
 use crate::parser;
 use crate::template::Template;
 use crate::types::coerce::{Coercions, Context, Number, STANDARD};
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, ErrorKind, Result};
 use crate::types::expression::{BinaryOp, Expression, NodeId, NodeKind, UnaryOp};
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
@@ -19,10 +19,7 @@ pub fn evaluate<T: VariableResolver>(input: &str, resolver: &T) -> Result<Value>
 
 /// Like [`evaluate`], with an explicit coercion policy.
 pub fn evaluate_with<T: VariableResolver>(input: &str, resolver: &T, coercions: &dyn Coercions) -> Result<Value> {
-    let expr = parser::parse_expression(input)?;
-    let evaluator = Evaluator::new_with_coercions(resolver, coercions);
-    let result = evaluator.evaluate(&expr).map_err(|e| Error::EvaluationFailed(format!("evaluation error: {}", e)))?;
-    Ok(result)
+    parser::parse_expression(input)?.evaluate_with(resolver, coercions)
 }
 
 /// Replace each `${...}` in `input` with the value of the expression inside it.
@@ -76,18 +73,30 @@ enum EvalStep {
     Apply(NodeId),
     /// Check that the dictionary key just beneath the top of the value stack is
     /// a string, and move it and the value on top into the dictionary being
-    /// built.
-    InsertEntry,
+    /// built. Names the key's node, where a key that is not a string is
+    /// reported.
+    InsertEntry(NodeId),
     /// The binary node's operators from this one on remain to be applied; the
     /// value to their left is on top of the value stack.
     Binary(NodeId, usize),
     /// The innermost dictionary being built is complete: move it onto the value
     /// stack.
     FinishDict,
-    /// Apply the operator to the two values on top of the value stack.
-    ApplyBinary(BinaryOp),
-    /// Replace the value on top of the value stack with its truth value.
-    ToBool,
+    /// Apply the binary node's operator at this index to the two values on top
+    /// of the value stack.
+    ApplyBinary(NodeId, usize),
+    /// Replace the value on top of the value stack with its truth value: the
+    /// right side of the binary node's `&&` or `||` at this index.
+    ToBool(NodeId, usize),
+}
+
+/// The operator at `i` in the binary node `id`, with its token's span and its
+/// right operand.
+fn operator(expr: &Expression, id: NodeId, i: usize) -> Option<&(BinaryOp, std::ops::Range<usize>, NodeId)> {
+    let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
+        unreachable!("names a binary node");
+    };
+    rest.get(i)
 }
 
 /// The value on top of the evaluator's value stack, removed.
@@ -126,6 +135,13 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     /// and then its value before checking that the key is a string, and a call
     /// evaluates the callee and then every argument before calling.
     ///
+    /// An error is located at the part of `expr` that failed: the variable that
+    /// did not resolve; the member, index or call whose lookup or host callback
+    /// failed; the operator token in a run of binary operators or `^`; the
+    /// unary operation; or the dictionary key that is not a string. Every
+    /// operand is evaluated before its operation's type checks, so a type error
+    /// is located at the operation rather than at an operand.
+    ///
     /// Uses an explicit work stack rather than recursion, so the native stack
     /// it needs does not grow with how deeply `expr` nests. Resolvers, objects
     /// and functions it calls out to need whatever stack they use themselves.
@@ -143,7 +159,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
             match step {
                 EvalStep::Eval(id) => match &expr.node(id).kind {
                     NodeKind::Literal(p) => values.push(Value::Primitive(p.clone())),
-                    NodeKind::Var(name) => values.push(self.eval_var(name)?),
+                    NodeKind::Var(name) => values.push(self.eval_var(name).map_err(expr.locate(&expr.node(id).span))?),
                     NodeKind::Group(inner) => steps.push(EvalStep::Eval(*inner)),
                     NodeKind::List(items) => {
                         steps.push(EvalStep::Apply(id));
@@ -153,7 +169,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                         dicts.push(BTreeMap::new());
                         steps.push(EvalStep::FinishDict);
                         for &(key, value) in pairs.iter().rev() {
-                            steps.extend([EvalStep::InsertEntry, EvalStep::Eval(value), EvalStep::Eval(key)]);
+                            steps.extend([EvalStep::InsertEntry(key), EvalStep::Eval(value), EvalStep::Eval(key)]);
                         }
                     }
                     NodeKind::Member { object, .. } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*object)]),
@@ -165,51 +181,53 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     }
                     NodeKind::Unary { operand, .. } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*operand)]),
                     NodeKind::Binary { first, .. } => steps.extend([EvalStep::Binary(id, 0), EvalStep::Eval(*first)]),
-                    NodeKind::Power(operands) => {
+                    NodeKind::Power { first, rest } => {
                         steps.push(EvalStep::Apply(id));
-                        steps.extend(operands.iter().rev().map(|&operand| EvalStep::Eval(operand)));
+                        steps.extend(rest.iter().rev().map(|&(_, operand)| EvalStep::Eval(operand)));
+                        steps.push(EvalStep::Eval(*first));
                     }
                 },
                 EvalStep::Apply(id) => {
-                    let value = self.apply(&expr.node(id).kind, &mut values)?;
+                    // `^` locates its own errors, at the operator that failed;
+                    // anything else is located at the whole operation
+                    let value = self.apply(expr, id, &mut values).map_err(expr.locate(&expr.node(id).span))?;
                     values.push(value);
                 }
-                EvalStep::InsertEntry => {
+                EvalStep::InsertEntry(key_id) => {
                     let value = pop(&mut values);
                     let Value::Primitive(Primitive::Str(key)) = pop(&mut values) else {
-                        return Err(Error::TypeMismatch("dict key must be a string".into()));
+                        return Err(Error::from(ErrorKind::TypeMismatch("dict key must be a string".into())).located(expr.source(), expr.node(key_id).span.clone()));
                     };
                     // duplicates allowed: last wins
                     dicts.last_mut().expect("a dictionary being built").insert(key, value);
                 }
                 EvalStep::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
                 EvalStep::Binary(id, i) => {
-                    let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
-                        unreachable!("EvalStep::Binary names a binary node");
-                    };
                     // past the last operator, the value on top is the result
-                    let Some(&(op, right)) = rest.get(i) else { continue };
+                    let Some((op, op_span, right)) = operator(expr, id, i) else { continue };
                     match op {
                         BinaryOp::Or | BinaryOp::And => {
-                            let left = self.context.to_bool(&pop(&mut values))?;
+                            let left = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
                             steps.push(EvalStep::Binary(id, i + 1));
                             // `true || ...` and `false && ...` are settled by the left
-                            if left == (op == BinaryOp::Or) {
+                            if left == (*op == BinaryOp::Or) {
                                 values.push(Value::from(left));
                             } else {
-                                steps.extend([EvalStep::ToBool, EvalStep::Eval(right)]);
+                                steps.extend([EvalStep::ToBool(id, i), EvalStep::Eval(*right)]);
                             }
                         }
-                        _ => steps.extend([EvalStep::Binary(id, i + 1), EvalStep::ApplyBinary(op), EvalStep::Eval(right)]),
+                        _ => steps.extend([EvalStep::Binary(id, i + 1), EvalStep::ApplyBinary(id, i), EvalStep::Eval(*right)]),
                     }
                 }
-                EvalStep::ApplyBinary(op) => {
+                EvalStep::ApplyBinary(id, i) => {
+                    let (op, op_span, _) = operator(expr, id, i).expect("an operator at the index");
                     let right = pop(&mut values);
                     let left = pop(&mut values);
-                    values.push(self.apply_binary(op, left, right)?);
+                    values.push(self.apply_binary(*op, left, right).map_err(expr.locate(op_span))?);
                 }
-                EvalStep::ToBool => {
-                    let value = self.context.to_bool(&pop(&mut values))?;
+                EvalStep::ToBool(id, i) => {
+                    let (_, op_span, _) = operator(expr, id, i).expect("an operator at the index");
+                    let value = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
                     values.push(Value::from(value));
                 }
             }
@@ -219,10 +237,10 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         Ok(pop(&mut values))
     }
 
-    /// Applies the operation `kind` to its operands, which are on top of
+    /// Applies the operation of node `id` to its operands, which are on top of
     /// `values`, the last one topmost. Removes them.
-    fn apply(&self, kind: &NodeKind, values: &mut Vec<Value>) -> Result<Value> {
-        match kind {
+    fn apply(&self, expr: &Expression, id: NodeId, values: &mut Vec<Value>) -> Result<Value> {
+        match &expr.node(id).kind {
             NodeKind::List(items) => Ok(list::new(take(values, items.len()))),
             NodeKind::Member { field, .. } => pop(values).get_member(field),
             NodeKind::Index { .. } => {
@@ -231,16 +249,16 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     Value::Object(obj) => match index {
                         Value::Primitive(Primitive::Int(i)) => obj.get_index(i),
                         Value::Primitive(Primitive::Str(s)) => obj.get_key_value(&s),
-                        other => Err(Error::NotIndexable(other.as_str_lossy())),
+                        other => Err(ErrorKind::NotIndexable(other.as_str_lossy()).into()),
                     },
-                    other => Err(Error::NotIndexable(other.type_name().into())),
+                    other => Err(ErrorKind::NotIndexable(other.type_name().into()).into()),
                 }
             }
             NodeKind::Call { args, .. } => {
                 let args = take(values, args.len());
                 match pop(values) {
                     Value::Object(obj) => obj.call(&args, &self.context),
-                    _ => Err(Error::NotCallable),
+                    _ => Err(ErrorKind::NotCallable.into()),
                 }
             }
             NodeKind::Unary { op, .. } => {
@@ -255,17 +273,18 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     // policy, and keeps an integer operand exact
                     UnaryOp::Neg => match self.context.to_number(&v)? {
                         // i64::MIN has no positive counterpart
-                        Number::Int(i) => Ok(Value::from(i.checked_neg().ok_or(Error::IntegerOverflow { op: "-" })?)),
+                        Number::Int(i) => Ok(Value::from(i.checked_neg().ok_or(ErrorKind::IntegerOverflow { op: "-" })?)),
                         Number::Float(f) => Ok(Value::from(-f)),
                     },
                 }
             }
-            NodeKind::Power(operands) => {
+            NodeKind::Power { rest, .. } => {
                 // evaluated left to right, combined right to left: the exponent
-                // is on top, and each base beneath it
+                // is on top, and each base beneath it, each pair with the `^`
+                // between them
                 let mut value = pop(values);
-                for _ in 1..operands.len() {
-                    value = self.power(pop(values), value)?;
+                for (op_span, _) in rest.iter().rev() {
+                    value = self.power(pop(values), value).map_err(expr.locate(op_span))?;
                 }
                 Ok(value)
             }
@@ -278,7 +297,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     fn eval_var(&self, name: &str) -> Result<Value> {
         match self.resolver.resolve(name) {
             Some(v) => Ok(v),
-            None => Err(Error::ResolveFailed(name.to_string())),
+            None => Err(ErrorKind::ResolveFailed(name.to_string()).into()),
         }
     }
 
@@ -317,7 +336,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     };
                     return Ok(Value::Primitive(Primitive::Bool(res)));
                 }
-                Err(Error::TypeMismatch("comparison requires two numbers or two strings".into()))
+                Err(ErrorKind::TypeMismatch("comparison requires two numbers or two strings".into()).into())
             }
             Add => {
                 // NOTE: STANDARD here too. A policy that read strings as numbers
@@ -325,13 +344,13 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                 // operator-dispatch change, not a coercion.
                 match (standard_number(&left), standard_number(&right)) {
                     // once dispatch has settled on arithmetic, integers stay integers
-                    (Some(Number::Int(a)), Some(Number::Int(b))) => Ok(Value::from(a.checked_add(b).ok_or(Error::IntegerOverflow { op: "+" })?)),
+                    (Some(Number::Int(a)), Some(Number::Int(b))) => Ok(Value::from(a.checked_add(b).ok_or(ErrorKind::IntegerOverflow { op: "+" })?)),
                     (Some(a), Some(b)) => Ok(Value::from(a.as_f64() + b.as_f64())),
                     _ => {
                         if let (Value::Primitive(Primitive::Str(as_)), Value::Primitive(Primitive::Str(bs_))) = (&left, &right) {
                             Ok(Value::Primitive(Primitive::Str(format!("{}{}", as_, bs_))))
                         } else {
-                            Err(Error::TypeMismatch("'+' expects numbers or strings".into()))
+                            Err(ErrorKind::TypeMismatch("'+' expects numbers or strings".into()).into())
                         }
                     }
                 }
@@ -343,13 +362,13 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                 let (left, right) = (self.context.to_number(&left)?, self.context.to_number(&right)?);
                 if let (Number::Int(a), Number::Int(b)) = (left, right) {
                     match op {
-                        Sub => return Ok(Value::from(a.checked_sub(b).ok_or(Error::IntegerOverflow { op: "-" })?)),
-                        Mul => return Ok(Value::from(a.checked_mul(b).ok_or(Error::IntegerOverflow { op: "*" })?)),
-                        Mod if b == 0 => return Err(Error::DivideByZero),
+                        Sub => return Ok(Value::from(a.checked_sub(b).ok_or(ErrorKind::IntegerOverflow { op: "-" })?)),
+                        Mul => return Ok(Value::from(a.checked_mul(b).ok_or(ErrorKind::IntegerOverflow { op: "*" })?)),
+                        Mod if b == 0 => return Err(ErrorKind::DivideByZero.into()),
                         // i64::MIN % -1 is mathematically 0, but Rust treats it as
                         // overflow (it checks against the quotient) and panics in
                         // every profile, so it has to go through checked_rem too
-                        Mod => return Ok(Value::from(a.checked_rem(b).ok_or(Error::IntegerOverflow { op: "%" })?)),
+                        Mod => return Ok(Value::from(a.checked_rem(b).ok_or(ErrorKind::IntegerOverflow { op: "%" })?)),
                         // Div is always float: 5 / 2 is 2.5, not 2
                         _ => {}
                     }
@@ -360,13 +379,13 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     Mul => a * b,
                     Div => {
                         if b == 0.0 {
-                            return Err(Error::DivideByZero);
+                            return Err(ErrorKind::DivideByZero.into());
                         }
                         a / b
                     }
                     Mod => {
                         if b == 0.0 {
-                            return Err(Error::DivideByZero);
+                            return Err(ErrorKind::DivideByZero.into());
                         }
                         a % b
                     }
@@ -411,7 +430,7 @@ mod tests {
                 "false_value" => Some(Value::from(2i64)),
                 "math.add" | "add" => Some(function::new(Rc::new(|args: &[Value], cx: &Context| -> Result<Value> {
                     if args.len() != 2 {
-                        return Err(Error::EvaluationFailed("need 2 args".into()));
+                        return Err(ErrorKind::Custom("need 2 args".into()).into());
                     }
                     // goes through the active policy, not a hardcoded conversion
                     Ok(Value::from(cx.to_number(&args[0])?.as_f64() + cx.to_number(&args[1])?.as_f64()))
@@ -454,7 +473,7 @@ mod tests {
             match name {
                 "a" => Ok(Value::Primitive(Primitive::Str("a".to_string()))),
                 "fun" => Ok(function::new(Rc::new(|_args: &[Value], _cx: &Context| -> Result<Value> { Ok(Value::Primitive(Primitive::Str("yes".to_string()))) }))),
-                _ => Err(Error::ResolveFailed(name.to_string())),
+                _ => Err(ErrorKind::ResolveFailed(name.to_string()).into()),
             }
         }
 
@@ -462,7 +481,7 @@ mod tests {
             if index == 0 {
                 Ok(Value::Primitive(Primitive::Str("zero".to_string())))
             } else {
-                Err(Error::IndexOutOfBounds { index, len: 1 })
+                Err(ErrorKind::IndexOutOfBounds { index, len: 1 }.into())
             }
         }
 
@@ -470,7 +489,7 @@ mod tests {
             if key == "k" {
                 Ok(Value::Primitive(Primitive::Str("v".to_string())))
             } else {
-                Err(Error::ResolveFailed(key.to_string()))
+                Err(ErrorKind::ResolveFailed(key.to_string()).into())
             }
         }
 
@@ -500,8 +519,8 @@ mod tests {
         let ev = Evaluator::new(&resolver);
         assert_eq!(ev.evaluate(&parser::parse_expression("1 + 2 * 3").unwrap()).unwrap(), Value::from(7i64));
         assert_eq!(ev.evaluate(&parser::parse_expression("true && !false").unwrap()).unwrap(), Value::from(true));
-        match ev.evaluate(&parser::parse_expression("1/0").unwrap()) {
-            Err(Error::DivideByZero) => (),
+        match ev.evaluate(&parser::parse_expression("1/0").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::DivideByZero) => (),
             other => panic!("expected div by zero, got {:?}", other),
         }
     }
@@ -557,23 +576,23 @@ mod tests {
         // [10, 20, 30][1] => 20
         assert_eq!(ev.evaluate(&parser::parse_expression("[10, 20, 30][1]").unwrap()).unwrap(), Value::from(20i64));
         // [10][1] => IndexOutOfBounds
-        match ev.evaluate(&parser::parse_expression("[10][1]").unwrap()) {
-            Err(Error::IndexOutOfBounds { index, len }) => {
+        match ev.evaluate(&parser::parse_expression("[10][1]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::IndexOutOfBounds { index, len }) => {
                 assert_eq!(index, 1);
                 assert_eq!(len, 1);
             }
             other => panic!("expected IndexOutOfBounds, got {:?}", other),
         }
         // [10]["0"] => WrongIndexType
-        match ev.evaluate(&parser::parse_expression("[10][\"0\"]").unwrap()) {
-            Err(Error::NotIndexable(idx)) => assert_eq!(idx, "0"),
+        match ev.evaluate(&parser::parse_expression("[10][\"0\"]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotIndexable(idx)) => assert_eq!(idx, "0"),
             other => panic!("expected NotIndexable(0), got {:?}", other),
         }
         // negative indices
         assert_eq!(ev.evaluate(&parser::parse_expression("[10, 20, 30][-1]").unwrap()).unwrap(), Value::from(30i64));
         assert_eq!(ev.evaluate(&parser::parse_expression("[10, 20, 30][-3]").unwrap()).unwrap(), Value::from(10i64));
-        match ev.evaluate(&parser::parse_expression("[10, 20, 30][-4]").unwrap()) {
-            Err(Error::IndexOutOfBounds { index, len }) => {
+        match ev.evaluate(&parser::parse_expression("[10, 20, 30][-4]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::IndexOutOfBounds { index, len }) => {
                 assert_eq!(index, -4);
                 assert_eq!(len, 3);
             }
@@ -587,12 +606,12 @@ mod tests {
         let ev = Evaluator::new(&resolver);
         // Dict via [key]
         assert_eq!(ev.evaluate(&parser::parse_expression("{\"a\": 1, \"b\": 2}[\"b\"]").unwrap()).unwrap(), Value::from(2i64));
-        match ev.evaluate(&parser::parse_expression("{\"a\": 1}[\"z\"]").unwrap()) {
-            Err(Error::NoSuchKey(k)) => assert_eq!(k, "z"),
+        match ev.evaluate(&parser::parse_expression("{\"a\": 1}[\"z\"]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NoSuchKey(k)) => assert_eq!(k, "z"),
             other => panic!("expected NoSuchKey, got {:?}", other),
         }
-        match ev.evaluate(&parser::parse_expression("{\"a\": 1}[0]").unwrap()) {
-            Err(Error::NotIndexable(idx)) => assert_eq!(idx, "0"),
+        match ev.evaluate(&parser::parse_expression("{\"a\": 1}[0]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotIndexable(idx)) => assert_eq!(idx, "0"),
             other => panic!("expected NotIndexable(0), got {:?}", other),
         }
         // Members: properties and methods
@@ -607,18 +626,18 @@ mod tests {
         assert_eq!(ev.evaluate(&parser::parse_expression("{\"a\":1, \"b\":2}.length").unwrap()).unwrap(), Value::from(2i64));
         assert_eq!(ev.evaluate(&parser::parse_expression("{\"a\":1}.keys().length").unwrap()).unwrap(), Value::from(1i64));
         // errors: dict dot key is unknown member now
-        match ev.evaluate(&parser::parse_expression("{\"a\": 1}.a").unwrap()) {
-            Err(Error::UnknownMember { member, .. }) => assert_eq!(member, "a"),
+        match ev.evaluate(&parser::parse_expression("{\"a\": 1}.a").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::UnknownMember { member, .. }) => assert_eq!(member, "a"),
             other => panic!("expected UnknownMember, got {:?}", other),
         }
         // errors: unknown member on list
-        match ev.evaluate(&parser::parse_expression("[1].toUpper").unwrap()) {
-            Err(Error::UnknownMember { member, .. }) => assert_eq!(member, "toUpper"),
+        match ev.evaluate(&parser::parse_expression("[1].toUpper").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::UnknownMember { member, .. }) => assert_eq!(member, "toUpper"),
             other => panic!("expected UnknownMember, got {:?}", other),
         }
         // calling non-call property is NotCallable
-        match ev.evaluate(&parser::parse_expression("'abc'.length()").unwrap()) {
-            Err(Error::NotCallable) => (),
+        match ev.evaluate(&parser::parse_expression("'abc'.length()").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCallable) => (),
             other => panic!("expected NotCallable, got {:?}", other),
         }
         // Nested
@@ -626,8 +645,8 @@ mod tests {
 
         // Computed dict key in literal and runtime enforcement of key type
         assert_eq!(ev.evaluate(&parser::parse_expression("{\"a\" + \"b\": 1}[\"ab\"]").unwrap()).unwrap(), Value::from(1i64));
-        match ev.evaluate(&parser::parse_expression("{1: 2}").unwrap()) {
-            Err(Error::TypeMismatch(msg)) => assert_eq!(msg, "dict key must be a string"),
+        match ev.evaluate(&parser::parse_expression("{1: 2}").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::TypeMismatch(msg)) => assert_eq!(msg, "dict key must be a string"),
             other => panic!("expected TypeMismatch for dict key, got {:?}", other),
         }
     }
@@ -725,12 +744,12 @@ mod tests {
         assert_eq!(eval("5.0 - 2"), Value::from(3.0f64));
 
         // divide-by-zero still fires on the integer path
-        match ev.evaluate(&parser::parse_expression("1 % 0").unwrap()) {
-            Err(Error::DivideByZero) => (),
+        match ev.evaluate(&parser::parse_expression("1 % 0").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::DivideByZero) => (),
             other => panic!("expected DivideByZero, got {:?}", other),
         }
-        match ev.evaluate(&parser::parse_expression("1 / 0").unwrap()) {
-            Err(Error::DivideByZero) => (),
+        match ev.evaluate(&parser::parse_expression("1 / 0").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::DivideByZero) => (),
             other => panic!("expected DivideByZero, got {:?}", other),
         }
     }
@@ -755,8 +774,8 @@ mod tests {
             (format!("{} % -1", min), "%"),
             (format!("-{}", min), "-"),
         ] {
-            match ev.evaluate(&parser::parse_expression(&src).unwrap()) {
-                Err(Error::IntegerOverflow { op }) => assert_eq!(op, expected_op, "input: {}", src),
+            match ev.evaluate(&parser::parse_expression(&src).unwrap()).map_err(Error::into_kind) {
+                Err(ErrorKind::IntegerOverflow { op }) => assert_eq!(op, expected_op, "input: {}", src),
                 other => panic!("expected IntegerOverflow for {:?}, got {:?}", src, other),
             }
         }
@@ -805,15 +824,15 @@ mod tests {
         assert_eq!(std_ev.evaluate(&parser::parse_expression("![]").unwrap()).unwrap(), Value::from(true));
 
         // strict policy does not
-        match ev.evaluate(&parser::parse_expression("1 && true").unwrap()) {
-            Err(Error::NotCoercible { type_name, target }) => {
+        match ev.evaluate(&parser::parse_expression("1 && true").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCoercible { type_name, target }) => {
                 assert_eq!(type_name, "number");
                 assert_eq!(target, "bool");
             }
             other => panic!("expected NotCoercible, got {:?}", other),
         }
-        match ev.evaluate(&parser::parse_expression("![]").unwrap()) {
-            Err(Error::NotCoercible { type_name, .. }) => assert_eq!(type_name, "list"),
+        match ev.evaluate(&parser::parse_expression("![]").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCoercible { type_name, .. }) => assert_eq!(type_name, "list"),
             other => panic!("expected NotCoercible, got {:?}", other),
         }
         // actual bools still work
@@ -857,8 +876,8 @@ mod tests {
         assert_eq!(ev.evaluate(&parser::parse_expression("!''").unwrap()).unwrap(), Value::from(true));
         assert_eq!(ev.evaluate(&parser::parse_expression("!'xyz'").unwrap()).unwrap(), Value::from(false));
         // the standard policy has no opinion on arbitrary strings
-        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("!'xyz'").unwrap()) {
-            Err(Error::NotCoercible { type_name, target }) => {
+        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("!'xyz'").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCoercible { type_name, target }) => {
                 assert_eq!(type_name, "string");
                 assert_eq!(target, "bool");
             }
@@ -871,8 +890,8 @@ mod tests {
             other => panic!("expected float, got {:?}", other),
         }
         // ... and the default policy still rejects it
-        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("add('2', 3)").unwrap()) {
-            Err(Error::NotCoercible { target, .. }) => assert_eq!(target, "number"),
+        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("add('2', 3)").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCoercible { target, .. }) => assert_eq!(target, "number"),
             other => panic!("expected NotCoercible, got {:?}", other),
         }
 
@@ -881,8 +900,8 @@ mod tests {
         assert_eq!(ev.evaluate(&parser::parse_expression("'2.5' * 2").unwrap()).unwrap(), Value::from(5.0f64));
         // unary negation goes through the policy as well
         assert_eq!(ev.evaluate(&parser::parse_expression("-'2'").unwrap()).unwrap(), Value::from(-2i64));
-        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("-'2'").unwrap()) {
-            Err(Error::NotCoercible { target, .. }) => assert_eq!(target, "number"),
+        match Evaluator::new(&resolver).evaluate(&parser::parse_expression("-'2'").unwrap()).map_err(Error::into_kind) {
+            Err(ErrorKind::NotCoercible { target, .. }) => assert_eq!(target, "number"),
             other => panic!("expected NotCoercible, got {:?}", other),
         }
         // '+' still concatenates strings even under a numeric-string policy
@@ -928,22 +947,14 @@ mod tests {
         eval_from_file(CASES, |src| Template::parse(src)?.evaluate(&resolver));
     }
 
-    /// The failure is located, and still carries the underlying error.
+    /// The failure is located in the template, and still carries the
+    /// underlying error.
     #[test]
     fn interpolation_evaluation_errors_say_which_expression_failed() {
         let err = evaluate_interpolations("${x} ${nope} ${x}", &MockResolver::new()).unwrap_err();
-        match err {
-            Error::InterpolationFailed {
-                segment: 2,
-                offset: 5,
-                line: 1,
-                column: 6,
-                ref error,
-            } => {
-                assert!(matches!(**error, Error::ResolveFailed(_)), "{:?}", error);
-            }
-            ref other => panic!("unexpected error: {:?}", other),
-        }
+        assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "nope"), "{:?}", err);
+        let location = err.location().unwrap();
+        assert_eq!((location.offset, location.line, location.column), (7, 1, 8));
     }
 
     /// The coercion policy reaches template evaluation.
@@ -953,7 +964,8 @@ mod tests {
         let template = Template::parse("${!0}").unwrap();
         assert_eq!(template.evaluate(&MockResolver::new()).unwrap(), "true");
         let err = template.evaluate_with(&MockResolver::new(), &StrictCoercions).unwrap_err();
-        assert!(matches!(err, Error::InterpolationFailed { segment: 0, .. }), "{:?}", err);
+        assert!(matches!(err.kind(), ErrorKind::NotCoercible { .. }), "{:?}", err);
+        assert_eq!(err.location().unwrap().span(), 2..4);
         assert!(evaluate_interpolations_with("${!0}", &MockResolver::new(), &StrictCoercions).is_err());
     }
 
@@ -1037,7 +1049,7 @@ mod tests {
             let flat = |op: BinaryOp, operand: fn(&mut Nodes) -> NodeId| {
                 let mut nodes = Nodes(Vec::new());
                 let first = operand(&mut nodes);
-                let rest = (0..DEPTH).map(|_| (op, operand(&mut nodes))).collect();
+                let rest = (0..DEPTH).map(|_| (op, 0..1, operand(&mut nodes))).collect();
                 nodes.push(NodeKind::Binary { first, rest });
                 nodes.finish()
             };
@@ -1057,7 +1069,17 @@ mod tests {
                 // o[0][0][0][0]
                 ("index chain", nested(var, |n, object| NodeKind::Index { object, index: n.int(0) }), "echo"),
                 // (((1 + 1) + 1) + 1), without the parentheses' own nodes
-                ("left-nested +", nested(|n| n.int(1), |n, first| NodeKind::Binary { first, rest: Box::new([(Add, n.int(1))]) }), "100001"),
+                (
+                    "left-nested +",
+                    nested(
+                        |n| n.int(1),
+                        |n, first| NodeKind::Binary {
+                            first,
+                            rest: Box::new([(Add, 0..1, n.int(1))]),
+                        },
+                    ),
+                    "100001",
+                ),
                 // 1 + (1 + (1 + 1))
                 (
                     "right-nested +",
@@ -1065,7 +1087,7 @@ mod tests {
                         |n| n.int(1),
                         |n, right| NodeKind::Binary {
                             first: n.int(1),
-                            rest: Box::new([(Add, right)]),
+                            rest: Box::new([(Add, 0..1, right)]),
                         },
                     ),
                     "100001",
@@ -1077,7 +1099,7 @@ mod tests {
                         |n| n.push(NodeKind::Literal(Primitive::Bool(false))),
                         |n, first| NodeKind::Binary {
                             first,
-                            rest: Box::new([(Or, n.push(NodeKind::Literal(Primitive::Bool(false))))]),
+                            rest: Box::new([(Or, 0..1, n.push(NodeKind::Literal(Primitive::Bool(false))))]),
                         },
                     ),
                     "false",
@@ -1090,8 +1112,9 @@ mod tests {
                     "long ^ chain",
                     {
                         let mut nodes = Nodes(Vec::new());
-                        let operands = (0..=DEPTH).map(|_| nodes.int(1)).collect();
-                        nodes.push(NodeKind::Power(operands));
+                        let first = nodes.int(1);
+                        let rest = (0..DEPTH).map(|_| (0..1, nodes.int(1))).collect();
+                        nodes.push(NodeKind::Power { first, rest });
                         nodes.finish()
                     },
                     "1",
@@ -1148,7 +1171,7 @@ mod tests {
     /// The result of `src`, rendered, and the names it looked up, in order.
     fn lookups(src: &str) -> (std::result::Result<String, String>, Vec<String>) {
         let resolver = Recording { lookups: Default::default() };
-        let result = parser::parse_expression(src).unwrap().evaluate(&resolver).map(|v| v.to_string()).map_err(|e| e.to_string());
+        let result = parser::parse_expression(src).unwrap().evaluate(&resolver).map(|v| v.to_string()).map_err(|e| e.kind().to_string());
         (result, resolver.lookups.into_inner())
     }
 
@@ -1266,12 +1289,86 @@ mod tests {
         ok("id(t || v1)", "true", &["id", "t"]);
     }
 
+    /// The offset and text an error from `src` is located at, with its kind.
+    fn located_at<'a>(src: &'a str, coercions: &dyn Coercions) -> (usize, &'a str, String) {
+        let err = parser::parse_expression(src).unwrap().evaluate_with(&MockResolver::new(), coercions).unwrap_err();
+        let location = err.location().unwrap_or_else(|| panic!("{:?}: no location in {:?}", src, err));
+        (location.offset, &src[location.span()], err.kind().to_string())
+    }
+
+    /// Errors point at the operation that failed: the operator token in a
+    /// chain, or the whole lookup, call, unary operation or dictionary key.
+    #[test]
+    fn errors_are_located_at_the_operation_that_failed() {
+        let cases: &[(&str, usize, &str, &str)] = &[
+            // operator chains, at the operator token that failed
+            ("x + 'a' - 1", 2, "+", "type mismatch: '+' expects numbers or strings"),
+            ("1 - 2 // - here\n - 'a' - 3", 17, "-", "cannot use string as number"),
+            ("1 < 'a'", 2, "<", "type mismatch: comparison requires two numbers or two strings"),
+            ("1 + 9223372036854775807 + 1", 2, "+", "integer overflow in '+'"),
+            ("1 + 2 * 9223372036854775807 * 1", 6, "*", "integer overflow in '*'"),
+            ("x / 0", 2, "/", "divide by zero"),
+            // `^` is right-associative: the right-hand pair is applied first
+            ("2 ^ 'a' ^ 3", 8, "^", "cannot use string as number"),
+            ("'a' ^ 2 ^ 3", 4, "^", "cannot use string as number"),
+            ("'a' // ^\n ^ 2", 10, "^", "cannot use string as number"),
+            // inside brackets and groups, still the operator
+            ("[1, 2][(x + 'a')]", 10, "+", "type mismatch: '+' expects numbers or strings"),
+            // lookups, calls and unary operations, as a whole
+            ("x[0]", 0, "x[0]", "not indexable: number"),
+            ("x(1)", 0, "x(1)", "variable is not callable"),
+            ("1 + -'a'", 4, "-'a'", "cannot use string as number"),
+            ("[1].nope", 0, "[1].nope", "unknown member 'nope' for type list"),
+            // errors from host objects and functions, at the lookup or call
+            ("global.a + global.nope", 11, "global.nope", "unable to resolve variable: \"nope\""),
+            ("global[0] + global[5]", 12, "global[5]", "index out of bounds: 5 (len: 1)"),
+            ("1 + add(1)", 4, "add(1)", "need 2 args"),
+            ("hi + add(1, 'a')", 5, "add(1, 'a')", "cannot use string as number"),
+            // a dictionary key that is not a string, at the key
+            ("{'a': 1, x: 2}", 9, "x", "type mismatch: dict key must be a string"),
+            // a variable that does not resolve
+            ("[x,\n  nope]", 6, "nope", "unable to resolve variable: \"nope\""),
+        ];
+        for &(src, offset, text, kind) in cases {
+            assert_eq!(located_at(src, &STANDARD), (offset, text, kind.to_string()), "{:?}", src);
+        }
+    }
+
+    /// Both truth checks of `&&` and `||` belong to the operator.
+    #[test]
+    fn logical_operators_locate_truth_checks_at_the_operator() {
+        use crate::types::coerce::StrictCoercions;
+        let cases: &[(&str, usize)] = &[
+            // the left side
+            ("1 && true", 2),
+            ("x || truth", 2),
+            // the right side
+            ("true && 1", 5),
+            ("false || false || 1", 15),
+            ("false || x && truth", 11),
+        ];
+        for &(src, offset) in cases {
+            let (at, text, kind) = located_at(src, &StrictCoercions);
+            assert_eq!((at, kind.as_str()), (offset, "cannot use number as bool"), "{:?}", src);
+            assert!(text == "&&" || text == "||", "{:?}: {:?}", src, text);
+        }
+    }
+
+    /// `evaluate_with` returns the evaluator's error itself, not a wrapper
+    /// around its message.
+    #[test]
+    fn evaluate_returns_the_error_unwrapped() {
+        let err = evaluate("1 +\n  nope", &MockResolver::new()).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::ResolveFailed("nope".into()));
+        assert_eq!(err.to_string(), "unable to resolve variable: \"nope\" at line 2, column 3\n2 |   nope\n  |   ^^^^");
+    }
+
     /// `(line, column, offset)` of the parse error for `input`.
     fn interpolation_failure(input: &str) -> (usize, usize, usize) {
-        match evaluate_interpolations(input, &MockResolver::new()).unwrap_err() {
-            Error::ParseError { line, column, offset, .. } => (line, column, offset),
-            other => panic!("expected a parse error, got: {:?}", other),
-        }
+        let err = evaluate_interpolations(input, &MockResolver::new()).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Parse(_)), "expected a parse error, got: {:?}", err);
+        let location = err.location().unwrap();
+        (location.line, location.column, location.offset)
     }
 
     /// An interpolated expression is parsed from a slice starting mid-string, so
@@ -1296,12 +1393,10 @@ mod tests {
         assert_eq!(interpolation_failure("${1} and ${2 * * }"), (1, 16, 15));
     }
 
-    /// The rendered diagram shows the caller's line, not the slice being parsed.
+    /// The snippet shows the caller's line, not the slice being parsed.
     #[test]
     fn interpolation_errors_render_the_original_line() {
-        let Error::ParseError { rendered, .. } = evaluate_interpolations("aaaaaaaaaa ${1 + + }", &MockResolver::new()).unwrap_err() else {
-            panic!("expected a parse error");
-        };
-        assert!(rendered.contains("1 | aaaaaaaaaa ${1 + + }"), "{}", rendered);
+        let err = evaluate_interpolations("aaaaaaaaaa ${1 + + }", &MockResolver::new()).unwrap_err();
+        assert_eq!(err.location().unwrap().snippet, "1 | aaaaaaaaaa ${1 + + }\n  |                  ^");
     }
 }

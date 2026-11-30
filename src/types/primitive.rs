@@ -1,4 +1,4 @@
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, ErrorKind, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Primitive {
@@ -51,24 +51,24 @@ impl From<&str> for Primitive {
 impl TryFrom<Primitive> for i64 {
     type Error = Error;
     fn try_from(p: Primitive) -> Result<Self> {
-        if let Primitive::Int(i) = p { Ok(i) } else { Err(Error::TypeMismatch("expected int".into())) }
+        if let Primitive::Int(i) = p { Ok(i) } else { Err(ErrorKind::TypeMismatch("expected int".into()).into()) }
     }
 }
 impl TryFrom<Primitive> for f64 {
     type Error = Error;
     fn try_from(p: Primitive) -> Result<Self> {
-        if let Primitive::Float(f) = p { Ok(f) } else { Err(Error::TypeMismatch("expected float".into())) }
+        if let Primitive::Float(f) = p { Ok(f) } else { Err(ErrorKind::TypeMismatch("expected float".into()).into()) }
     }
 }
 impl TryFrom<Primitive> for bool {
     type Error = Error;
     fn try_from(p: Primitive) -> Result<Self> {
-        if let Primitive::Bool(b) = p { Ok(b) } else { Err(Error::TypeMismatch("expected bool".into())) }
+        if let Primitive::Bool(b) = p { Ok(b) } else { Err(ErrorKind::TypeMismatch("expected bool".into()).into()) }
     }
 }
 impl TryFrom<Primitive> for String {
     type Error = Error;
     fn try_from(p: Primitive) -> Result<Self> {
-        if let Primitive::Str(s) = p { Ok(s) } else { Err(Error::TypeMismatch("expected string".into())) }
+        if let Primitive::Str(s) = p { Ok(s) } else { Err(ErrorKind::TypeMismatch("expected string".into()).into()) }
     }
 }

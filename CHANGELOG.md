@@ -11,6 +11,13 @@
   - `a[i]` evaluates `i` even when `a` cannot be indexed. It used to fail before evaluating `i`.
   - `f(x)` evaluates its arguments even when `f` is not callable. It used to fail before evaluating them.
   - A dictionary literal evaluates a key's value before checking that the key is a string. It used to check the key first.
+- `Error` is a struct holding an `ErrorKind`, which callers match on with `err.kind()`, and, for errors from parsing or evaluation, a `Location` from `err.location()`. Build one from a kind with `ErrorKind::X(..).into()`.
+  - Runtime errors are located at the subexpression that failed: the unresolved variable, the failing member, index or call (including errors returned by host objects and functions), the operator token in an operator chain, the unary operation, or the dictionary key that is not a string. For an expression in a template, positions are in the whole template.
+  - A `Location` has the byte offset and end, the 1-based line and column, and a snippet: the source line with a caret under the failing text. `Display` shows the kind's message followed by the position and the snippet.
+  - Parse errors have the same shape: `Error::ParseError { line, column, offset, message, rendered }` is now `ErrorKind::Parse(message)` with a location, and the snippet replaces pest's `rendered` diagram.
+  - `Error::InterpolationFailed` is gone. A failure in a template is no longer wrapped; it is located at the failing subexpression, or for an error from an `evaluate_rendered` callback at the whole `${...}`.
+  - `evaluate` and `evaluate_with` no longer wrap evaluation failures in `EvaluationFailed`, so the original kind can be matched.
+  - `Error::EvaluationFailed(String)` is now `ErrorKind::Custom(String)`, for host code to report a failure in its own words. It displays as the message alone.
 
 ### Added
 
