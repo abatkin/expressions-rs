@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::evaluator::{Evaluator, VariableResolver};
 use crate::parser::{self, ParseOptions};
 use crate::types::coerce::Coercions;
-use crate::types::error::Result;
+use crate::types::error::{Error, Result};
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 
@@ -93,13 +93,19 @@ pub(crate) enum NodeKind {
         operand: NodeId,
     },
     /// Operators of one precedence, applied left to right: `a - b + c` is
-    /// `first: a, rest: [(Sub, b), (Add, c)]`.
+    /// `first: a, rest: [(Sub, b), (Add, c)]`, each operator with the span of
+    /// its token, so a failure can point at the operator that failed.
     Binary {
         first: NodeId,
-        rest: Box<[(BinaryOp, NodeId)]>,
+        rest: Box<[(BinaryOp, Range<usize>, NodeId)]>,
     },
-    /// The operands of a run of `^`, at least two, combined right to left.
-    Power(Box<[NodeId]>),
+    /// A run of `^`, at least one, evaluated left to right and combined right
+    /// to left. Each operand after the first comes with the span of the `^`
+    /// before it.
+    Power {
+        first: NodeId,
+        rest: Box<[(Range<usize>, NodeId)]>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +184,11 @@ impl Expression {
     pub(crate) fn node(&self, id: NodeId) -> &Node {
         &self.inner.nodes[id]
     }
+
+    /// Locates an error at bytes `span` of the source, for `map_err`.
+    pub(crate) fn locate<'a>(&'a self, span: &'a Range<usize>) -> impl FnOnce(Error) -> Error + 'a {
+        move |error| error.located(self.source(), span.clone())
+    }
 }
 
 /// Shows the expression's text rather than its nodes.
@@ -214,12 +225,18 @@ pub(crate) mod tests {
                 NodeKind::Unary { op, operand } => format!("({}{})", if *op == UnaryOp::Not { "!" } else { "-" }, go(expr, *operand)),
                 NodeKind::Binary { first, rest } => {
                     let mut out = format!("({}", go(expr, *first));
-                    for (op, operand) in rest.iter() {
+                    for (op, _, operand) in rest.iter() {
                         out.push_str(&format!(" {} {}", symbol(*op), go(expr, *operand)));
                     }
                     out + ")"
                 }
-                NodeKind::Power(operands) => format!("({})", operands.iter().map(|&i| go(expr, i)).collect::<Vec<_>>().join(" ^ ")),
+                NodeKind::Power { first, rest } => {
+                    let mut out = format!("({}", go(expr, *first));
+                    for (_, operand) in rest.iter() {
+                        out.push_str(&format!(" ^ {}", go(expr, *operand)));
+                    }
+                    out + ")"
+                }
             }
         }
         go(expr, expr.root())
@@ -277,6 +294,28 @@ pub(crate) mod tests {
         assert_eq!(spans("[1, 'x']"), ["1", "'x'", "[1, 'x']"]);
         assert_eq!(spans("{'k': v}"), ["'k'", "v", "{'k': v}"]);
         assert_eq!(spans("!(a || b)"), ["a", "b", "a || b", "(a || b)", "!(a || b)"]);
+    }
+
+    /// The text of each operator token in the root's run of operators.
+    fn operators(src: &str) -> Vec<(usize, &str)> {
+        let expr = Expression::parse(src).unwrap();
+        let spans: Vec<Range<usize>> = match &expr.node(expr.root()).kind {
+            NodeKind::Binary { rest, .. } => rest.iter().map(|(_, span, _)| span.clone()).collect(),
+            NodeKind::Power { rest, .. } => rest.iter().map(|(span, _)| span.clone()).collect(),
+            other => panic!("not an operator chain: {:?}", other),
+        };
+        spans.into_iter().map(|span| (span.start, &src[span])).collect()
+    }
+
+    /// Operator tokens keep their spans, wherever whitespace and comments put
+    /// them, including comments that contain the same operator.
+    #[test]
+    fn operators_have_spans() {
+        assert_eq!(operators("a + b - c"), [(2, "+"), (6, "-")]);
+        assert_eq!(operators("a<=b"), [(1, "<=")]);
+        assert_eq!(operators("a || b || c"), [(2, "||"), (7, "||")]);
+        assert_eq!(operators("a // + \n + b"), [(9, "+")]);
+        assert_eq!(operators("a // ^\n ^ b ^ c"), [(8, "^"), (12, "^")]);
     }
 
     /// Trailing whitespace and comments belong to no node, after a unary

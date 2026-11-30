@@ -1,9 +1,10 @@
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, ErrorKind, Result};
 use crate::types::expression::{BinaryOp, Expression, Node, NodeId, NodeKind, UnaryOp};
 use crate::types::primitive::Primitive;
-use pest::error::{Error as PestError, ErrorVariant, InputLocation, LineColLocation};
+use pest::Parser;
+use pest::error::{Error as PestError, ErrorVariant, InputLocation};
 use pest::iterators::{Pair, Pairs};
-use pest::{Parser, Position, Span};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(pest_derive::Parser)]
@@ -52,61 +53,17 @@ impl<'a> Origin<'a> {
         self.build(ErrorVariant::CustomError { message }, start, None)
     }
 
-    /// Positions arrive relative to the fragment; shift them and rebuild the error
-    /// through pest against the whole input. Shifting the reported line and column
-    /// directly would not work -- the fragment's line 1 is not the input's line 1,
-    /// and the source line pest renders in its caret diagram is the fragment's
-    /// rather than the user's. Re-running pest's own machinery fixes all three at
-    /// once, and keeps the diagram consistent with the numbers beside it.
+    /// Positions arrive relative to the fragment; shift them onto the whole
+    /// input, so the line, column and snippet are those of the line the user
+    /// wrote rather than of the fragment.
     fn build(&self, variant: ErrorVariant<Rule>, start: usize, end: Option<usize>) -> Error {
         // A String, not the Rule: the grammar stays an implementation detail, so
         // renaming a rule is not a breaking change for callers.
         let message = variant.message().into_owned();
-        let offset = self.offset + start;
-
-        let rebased = match end {
-            Some(end) => Span::new(self.input, offset, self.offset + end).map(|span| PestError::new_from_span(variant, span)),
-            None => Position::new(self.input, offset).map(|pos| PestError::new_from_pos(variant, pos)),
-        };
-
-        match rebased {
-            Some(err) => {
-                let (line, column) = match err.line_col {
-                    LineColLocation::Pos(pos) => pos,
-                    LineColLocation::Span(start, _) => start,
-                };
-                Error::ParseError {
-                    line,
-                    column,
-                    offset,
-                    message,
-                    rendered: err.to_string(),
-                }
-            }
-            // Unreachable for offsets pest handed us, but guessing a position would
-            // be worse than computing the one thing we can still be sure of.
-            None => {
-                let (line, column) = line_col(self.input, offset);
-                Error::ParseError {
-                    line,
-                    column,
-                    offset,
-                    message: message.clone(),
-                    rendered: message,
-                }
-            }
-        }
+        let start = self.offset + start;
+        let end = end.map_or(start, |end| self.offset + end);
+        Error::from(ErrorKind::Parse(message)).located(self.input, start..end)
     }
-}
-
-/// 1-based line and character column of `offset` within `text`.
-///
-/// Counts `\n` only, which matches both pest and the grammar's `NEWLINE`.
-pub(crate) fn line_col(text: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(text.len());
-    let before = &text[..offset];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    (before.matches('\n').count() + 1, before[line_start..].chars().count() + 1)
 }
 
 /// How deeply an expression may nest, unless [`ParseOptions`] says otherwise.
@@ -130,13 +87,20 @@ pub struct ParseOptions {
     /// one precedence level adds one to its deepest operand. For example,
     /// `a + b - c` has depth two and `a + b * c` has depth three.
     /// Each unary or postfix operation, list, dictionary, and pair of
-    /// parentheses adds one level. Parsing fails with [`Error::ParseError`]
+    /// parentheses adds one level. Parsing fails with [`ErrorKind::Parse`]
     /// at the first point past the limit.
     ///
     /// Parsing recurses once per level, so the limit keeps deep input from
     /// overflowing the stack. (Evaluating and dropping a parsed [`Expression`]
     /// do not recurse.) The default fits a 2 MiB thread in a debug build. Raise
     /// it only on threads with the stack to match.
+    ///
+    /// pest matches brackets before this limit is checked, so for brackets
+    /// nested far past it the error comes from pest's own stack guard ("stack
+    /// limit reached"). That guard is automatic only on the x86_64 and aarch64
+    /// `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets.
+    /// Elsewhere, enable this crate's `stack-guard` feature or bound the
+    /// input's length.
     pub max_depth: usize,
 }
 
@@ -240,6 +204,12 @@ impl Builder<'_> {
         self.push(kind, span.start(), span.end())
     }
 
+    /// Where `pair` is in the whole source.
+    fn span_of(&self, pair: &Pair<Rule>) -> Range<usize> {
+        let span = pair.as_span();
+        self.origin.offset + span.start()..self.origin.offset + span.end()
+    }
+
     /// Where `id` starts and ends in the fragment.
     fn bounds(&self, id: NodeId) -> (usize, usize) {
         let span = &self.nodes[id].span;
@@ -248,7 +218,7 @@ impl Builder<'_> {
 
     fn expr(&mut self, pair: Pair<Rule>, outer: usize) -> Result<Built> {
         if pair.as_rule() != Rule::expr {
-            return Err(Error::InternalParserError(format!("expected expr, got: {:?}", pair)));
+            return Err(ErrorKind::InternalParserError(format!("expected expr, got: {:?}", pair)).into());
         }
         self.check(outer + 1, &pair)?;
         let mut pairs = pair.into_inner();
@@ -289,9 +259,10 @@ impl Builder<'_> {
         let start = self.bounds(first).0;
         let end = self.bounds(rest.last().expect("at least one operator").1).1;
         let kind = if level == precedence(Rule::op_pow) {
-            NodeKind::Power(std::iter::once(first).chain(rest.into_iter().map(|(_, operand)| operand)).collect())
+            let rest = rest.into_iter().map(|(op, operand)| (self.span_of(&op), operand)).collect();
+            NodeKind::Power { first, rest }
         } else {
-            let rest = rest.into_iter().map(|(op, operand)| Ok((binary_op(&op)?, operand))).collect::<Result<_>>()?;
+            let rest = rest.into_iter().map(|(op, operand)| Ok((binary_op(&op)?, self.span_of(&op), operand))).collect::<Result<_>>()?;
             NodeKind::Binary { first, rest }
         };
         Ok((self.push(kind, start, end), depth))
@@ -317,7 +288,7 @@ impl Builder<'_> {
                 Rule::not_op => UnaryOp::Not,
                 Rule::neg_op => UnaryOp::Neg,
                 r => {
-                    return Err(Error::InternalParserError(format!("unexpected unary op: {:?}", r)));
+                    return Err(ErrorKind::InternalParserError(format!("unexpected unary op: {:?}", r)).into());
                 }
             };
             ops.push((op, start));
@@ -364,7 +335,7 @@ impl Builder<'_> {
                     NodeKind::Member { object: expr, field }
                 }
                 r => {
-                    return Err(Error::InternalParserError(format!("unexpected postfix op: {:?}", r)));
+                    return Err(ErrorKind::InternalParserError(format!("unexpected postfix op: {:?}", r)).into());
                 }
             };
             expr = self.push(kind, start, end);
@@ -406,7 +377,7 @@ impl Builder<'_> {
                 Ok((self.push_pair(NodeKind::List(elems.into()), &at), depth + 1))
             }
             Rule::dict => self.dict(pair, outer),
-            r => Err(Error::InternalParserError(format!("unexpected primary op: {:?}", r))),
+            r => Err(ErrorKind::InternalParserError(format!("unexpected primary op: {:?}", r)).into()),
         }
     }
 
@@ -467,7 +438,7 @@ fn binary_op(op: &Pair<Rule>) -> Result<BinaryOp> {
             "/" => BinaryOp::Div,
             _ => BinaryOp::Mod,
         },
-        r => return Err(Error::InternalParserError(format!("unexpected infix op: {:?}", r))),
+        r => return Err(ErrorKind::InternalParserError(format!("unexpected infix op: {:?}", r)).into()),
     })
 }
 
@@ -484,7 +455,7 @@ fn parse_number(pair: &Pair<Rule>, origin: Origin) -> Result<Primitive> {
             let v: f64 = s.parse().map_err(|_| origin.at_pair(&inner, format!("invalid float literal: {}", s)))?;
             Ok(Primitive::Float(v))
         }
-        r => Err(Error::InternalParserError(format!("unexpected number: {:?}", r))),
+        r => Err(ErrorKind::InternalParserError(format!("unexpected number: {:?}", r)).into()),
     }
 }
 
@@ -544,8 +515,10 @@ mod tests {
 
     /// `(line, column, offset, message)` of the parse error for `input`.
     fn parse_failure(input: &str) -> (usize, usize, usize, String) {
-        match parse_expression(input).unwrap_err() {
-            Error::ParseError { line, column, offset, message, .. } => (line, column, offset, message),
+        let err = parse_expression(input).unwrap_err();
+        let location = err.location().unwrap_or_else(|| panic!("no location: {:?}", err)).clone();
+        match err.into_kind() {
+            ErrorKind::Parse(message) => (location.line, location.column, location.offset, message),
             other => panic!("expected a parse error, got: {:?}", other),
         }
     }
@@ -567,11 +540,9 @@ mod tests {
     /// The caret diagram is the useful part of a pest error, so it survives.
     #[test]
     fn parse_errors_keep_the_caret_diagram() {
-        let Error::ParseError { rendered, .. } = parse_expression("1 + + ").unwrap_err() else {
-            panic!("expected a parse error");
-        };
-        assert!(rendered.contains("1 | 1 + + "), "{}", rendered);
-        assert!(rendered.contains('^'), "{}", rendered);
+        let err = parse_expression("1 + + ").unwrap_err();
+        assert_eq!(err.location().unwrap().snippet, "1 | 1 + + \n  |     ^");
+        assert_eq!(err.to_string(), "parse error: expected unary at line 1, column 5\n1 | 1 + + \n  |     ^");
     }
 
     #[test]
@@ -619,10 +590,8 @@ mod tests {
     /// The diagram has to agree with the numbers reported beside it.
     #[test]
     fn rendered_diagram_splits_on_newlines() {
-        let Error::ParseError { rendered, .. } = parse_expression("1 +\r\n2 * * 3").unwrap_err() else {
-            panic!("expected a parse error");
-        };
-        assert!(rendered.contains("2 | 2 * * 3"), "{}", rendered);
+        let err = parse_expression("1 +\r\n2 * * 3").unwrap_err();
+        assert_eq!(err.location().unwrap().snippet, "2 | 2 * * 3\n  |     ^");
     }
 
     /// A literal too large for an `i64` is a user error, not an internal one.
@@ -714,9 +683,12 @@ mod tests {
     #[test]
     fn too_deep_points_into_the_part_past_the_limit() {
         let shallow = ParseOptions::default().with_max_depth(3);
-        let failure = |input: &str| match parse_expression_with(input, &shallow).unwrap_err() {
-            Error::ParseError { offset, message, .. } => (offset, message),
-            other => panic!("expected a parse error, got: {:?}", other),
+        let failure = |input: &str| {
+            let err = parse_expression_with(input, &shallow).unwrap_err();
+            match err.kind() {
+                ErrorKind::Parse(message) => (err.location().unwrap().offset, message.clone()),
+                other => panic!("expected a parse error, got: {:?}", other),
+            }
         };
         // ........................0123456789012
         assert_eq!(failure("1 + 2 * 3 ^ 4"), (10, "expression is nested too deeply (the limit is 3 levels)".to_string()));

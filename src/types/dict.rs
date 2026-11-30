@@ -1,5 +1,5 @@
 use crate::types::coerce::Context;
-use crate::types::error::{Error, Result};
+use crate::types::error::{ErrorKind, Result};
 use crate::types::object::Object;
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
@@ -49,7 +49,7 @@ impl Object for DictObject {
                     if let Value::Primitive(Primitive::Str(s)) = arg {
                         Ok(Value::from(base.contains_key(s)))
                     } else {
-                        Err(Error::TypeMismatch("contains expects a string".into()))
+                        Err(ErrorKind::TypeMismatch("contains expects a string".into()).into())
                     }
                 }))
             }
@@ -57,24 +57,25 @@ impl Object for DictObject {
                 let base = self.map.clone();
                 Ok(function::new(std::rc::Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
-                        return Err(Error::EvaluationFailed("expected 2 args".into()));
+                        return Err(ErrorKind::Custom("expected 2 args".into()).into());
                     }
                     let key = match &args[0] {
                         Value::Primitive(Primitive::Str(s)) => s.clone(),
-                        _ => return Err(Error::TypeMismatch("get expects string key".into())),
+                        _ => return Err(ErrorKind::TypeMismatch("get expects string key".into()).into()),
                     };
                     if let Some(v) = base.get(&key) { Ok(v.clone()) } else { Ok(args[1].clone()) }
                 })))
             }
-            _ => Err(Error::UnknownMember {
+            _ => Err(ErrorKind::UnknownMember {
                 type_name: "dict".into(),
                 member: name.to_string(),
-            }),
+            }
+            .into()),
         }
     }
 
     fn get_key_value(&self, key: &str) -> Result<Value> {
-        self.map.get(key).cloned().ok_or(Error::NoSuchKey(key.to_string()))
+        self.map.get(key).cloned().ok_or_else(|| ErrorKind::NoSuchKey(key.to_string()).into())
     }
 
     fn as_string(&self) -> Option<String> {

@@ -6,7 +6,7 @@
 use simple_expressions::evaluator::{VariableResolver, evaluate};
 use simple_expressions::parser::{DEFAULT_MAX_DEPTH, ParseOptions, parse_expression, parse_expression_with};
 use simple_expressions::template::Template;
-use simple_expressions::types::error::Error;
+use simple_expressions::types::error::ErrorKind;
 use simple_expressions::types::value::Value;
 
 struct Vars;
@@ -53,7 +53,7 @@ fn the_default_limit_parses_and_evaluates_on_a_small_stack() {
 fn one_level_past_the_limit_is_a_parse_error() {
     for (name, src, _) in nested(DEFAULT_MAX_DEPTH + 1) {
         match on_stack(SMALL, move || parse_expression(&src)) {
-            Err(Error::ParseError { message, .. }) => assert!(message.contains("nested too deeply"), "{}: {}", name, message),
+            Err(e) if matches!(e.kind(), ErrorKind::Parse(_)) => assert!(e.kind().to_string().contains("nested too deeply"), "{}: {}", name, e),
             other => panic!("{}: expected a parse error, got {:?}", name, other.map(|_| ())),
         }
     }
@@ -80,9 +80,9 @@ fn far_past_the_limit_is_a_parse_error_not_a_crash() {
         }
         let template = format!("a ${{{}}} b", src);
         let result = on_stack(SMALL, move || parse_expression(&src).map(|_| ()));
-        assert!(matches!(result, Err(Error::ParseError { .. })), "{}: {:?}", name, result);
+        assert!(matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::Parse(_))), "{}: {:?}", name, result);
         let result = on_stack(SMALL, move || Template::parse(&template).map(|_| ()));
-        assert!(matches!(result, Err(Error::ParseError { .. })), "template {}: {:?}", name, result);
+        assert!(matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::Parse(_))), "template {}: {:?}", name, result);
     }
 }
 

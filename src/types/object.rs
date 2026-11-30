@@ -1,5 +1,5 @@
 use crate::types::coerce::Context;
-use crate::types::error::Result;
+use crate::types::error::{ErrorKind, Result};
 use crate::types::value::Value;
 use std::any::Any;
 use std::fmt::{Debug, Display, Formatter};
@@ -9,13 +9,13 @@ pub trait Object: Any {
         "object"
     }
     fn get_member(&self, name: &str) -> Result<Value> {
-        Err(crate::types::error::Error::ResolveFailed(name.into()))
+        Err(ErrorKind::ResolveFailed(name.into()).into())
     }
     fn get_index(&self, index: i64) -> Result<Value> {
-        Err(crate::types::error::Error::NotIndexable(index.to_string()))
+        Err(ErrorKind::NotIndexable(index.to_string()).into())
     }
     fn get_key_value(&self, key: &str) -> Result<Value> {
-        Err(crate::types::error::Error::NotIndexable(key.into()))
+        Err(ErrorKind::NotIndexable(key.into()).into())
     }
     fn as_string(&self) -> Option<String> {
         None
@@ -30,7 +30,7 @@ pub trait Object: Any {
         None
     }
     fn call(&self, _args: &[Value], _cx: &Context) -> Result<Value> {
-        Err(crate::types::error::Error::NotCallable)
+        Err(ErrorKind::NotCallable.into())
     }
     fn equals(&self, _other: &Value) -> bool {
         false

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::evaluator::{Evaluator, VariableResolver};
 use crate::parser;
 use crate::types::coerce::{Coercions, STANDARD};
-use crate::types::error::{Error, Result};
+use crate::types::error::Result;
 use crate::types::expression::Expression;
 use crate::types::value::Value;
 
@@ -66,9 +66,11 @@ pub enum Segment {
 impl Template {
     /// Parse every `${...}` in `input`. Nothing is resolved or evaluated.
     ///
-    /// Parse errors are [`Error::ParseError`], positioned in `input` as a whole
+    /// Parse errors are [`ErrorKind::Parse`], located in `input` as a whole
     /// rather than in the expression the error occurred in. A `${` with no
     /// matching `}` is a parse error.
+    ///
+    /// [`ErrorKind::Parse`]: crate::types::error::ErrorKind::Parse
     pub fn parse(input: &str) -> Result<Template> {
         Self::parse_with(input, &parser::ParseOptions::default())
     }
@@ -152,7 +154,8 @@ impl Template {
 
     /// Like [`Template::evaluate`], with an explicit coercion policy.
     ///
-    /// Failures are [`Error::InterpolationFailed`], never a parse error.
+    /// A failure is never a parse error. It is located at the subexpression that
+    /// failed, as [`Evaluator::evaluate`] describes, in the template's source.
     pub fn evaluate_with<T: VariableResolver>(&self, resolver: &T, coercions: &dyn Coercions) -> Result<String> {
         self.evaluate_rendered(resolver, coercions, |value| Ok(value.to_string()))
     }
@@ -161,14 +164,14 @@ impl Template {
     /// into text by `render` instead of `Display`.
     ///
     /// `render` is called once per expression, left to right, after it evaluates
-    /// successfully. An `Err` from it is reported like an evaluation failure, as
-    /// [`Error::InterpolationFailed`] wrapping the caller's error unchanged.
+    /// successfully. An `Err` from it is returned with its kind unchanged,
+    /// located at the whole `${...}` whose value it rejected.
     ///
     /// ```
     /// use simple_expressions::evaluator::VariableResolver;
     /// use simple_expressions::template::Template;
     /// use simple_expressions::types::coerce::STANDARD;
-    /// use simple_expressions::types::error::Error;
+    /// use simple_expressions::types::error::ErrorKind;
     /// use simple_expressions::types::value::Value;
     ///
     /// struct NoVars;
@@ -181,20 +184,22 @@ impl Template {
     /// // accept only scalars
     /// let scalars_only = |v: &Value| match v {
     ///     Value::Primitive(p) => Ok(p.to_string()),
-    ///     other => Err(Error::TypeMismatch(format!("cannot interpolate a {}", other.type_name()))),
+    ///     other => Err(ErrorKind::TypeMismatch(format!("cannot interpolate a {}", other.type_name())).into()),
     /// };
     ///
     /// let ok = Template::parse("n=${1 + 2}").unwrap();
     /// assert_eq!(ok.evaluate_rendered(&NoVars, &STANDARD, scalars_only).unwrap(), "n=3");
     ///
     /// let bad = Template::parse("a${1}b${[1, 2]}").unwrap();
-    /// match bad.evaluate_rendered(&NoVars, &STANDARD, scalars_only).unwrap_err() {
-    ///     Error::InterpolationFailed { segment, offset, error, .. } => {
-    ///         assert_eq!((segment, offset), (3, 6));
-    ///         assert!(matches!(*error, Error::TypeMismatch(_)));
-    ///     }
-    ///     other => panic!("{other:?}"),
-    /// }
+    /// let err = bad.evaluate_rendered(&NoVars, &STANDARD, scalars_only).unwrap_err();
+    /// assert!(matches!(err.kind(), ErrorKind::TypeMismatch(m) if m == "cannot interpolate a list"));
+    /// assert_eq!(err.location().unwrap().span(), 6..15);
+    /// assert_eq!(
+    ///     err.to_string(),
+    ///     "type mismatch: cannot interpolate a list at line 1, column 7\n\
+    ///      1 | a${1}b${[1, 2]}\n  \
+    ///        |       ^^^^^^^^^"
+    /// );
     /// ```
     pub fn evaluate_rendered<T, R>(&self, resolver: &T, coercions: &dyn Coercions, mut render: R) -> Result<String>
     where
@@ -203,35 +208,25 @@ impl Template {
     {
         let evaluator = Evaluator::new_with_coercions(resolver, coercions);
         let mut out = String::with_capacity(self.source.len());
-        for (index, segment) in self.segments.iter().enumerate() {
+        for segment in &self.segments {
             match segment {
                 Segment::Literal(text) => out.push_str(text),
                 Segment::Expression { expr, span } => {
-                    let text = evaluator.evaluate(expr).and_then(|value| render(&value)).map_err(|error| self.failure(index, span.start, error))?;
+                    // evaluation errors come back located within `expr`
+                    let value = evaluator.evaluate(expr)?;
+                    let text = render(&value).map_err(|error| error.located(&self.source, span.clone()))?;
                     out.push_str(&text);
                 }
             }
         }
         Ok(out)
     }
-
-    /// `error`, located at the expression at `segment`, whose `${` is at byte
-    /// `offset` of the source.
-    fn failure(&self, segment: usize, offset: usize, error: Error) -> Error {
-        let (line, column) = parser::line_col(&self.source, offset);
-        Error::InterpolationFailed {
-            segment,
-            offset,
-            line,
-            column,
-            error: Box::new(error),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::error::{Error, ErrorKind};
     use std::cell::RefCell;
 
     struct Vars;
@@ -249,11 +244,16 @@ mod tests {
         Template::parse(input).unwrap().evaluate(&Vars).unwrap()
     }
 
+    /// `(line, column, offset)` of the location of `err`.
+    fn position(err: &Error) -> (usize, usize, usize) {
+        let location = err.location().unwrap_or_else(|| panic!("no location: {:?}", err));
+        (location.line, location.column, location.offset)
+    }
+
     fn parse_failure(input: &str) -> (usize, usize, usize) {
-        match Template::parse(input).unwrap_err() {
-            Error::ParseError { line, column, offset, .. } => (line, column, offset),
-            other => panic!("expected a parse error, got: {:?}", other),
-        }
+        let err = Template::parse(input).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Parse(_)), "expected a parse error, got: {:?}", err);
+        position(&err)
     }
 
     #[test]
@@ -354,8 +354,8 @@ mod tests {
     fn unclosed_interpolation_is_a_parse_error() {
         // ............................01234567
         assert_eq!(parse_failure("abc ${x"), (1, 8, 7));
-        assert!(matches!(Template::parse("${").unwrap_err(), Error::ParseError { .. }));
-        assert!(matches!(Template::parse("a ${'}'").unwrap_err(), Error::ParseError { .. }));
+        assert!(matches!(Template::parse("${").unwrap_err().kind(), ErrorKind::Parse(_)));
+        assert!(matches!(Template::parse("a ${'}'").unwrap_err().kind(), ErrorKind::Parse(_)));
     }
 
     #[test]
@@ -368,39 +368,28 @@ mod tests {
     fn syntax_error_on_a_later_line() {
         // line 3 starts at byte 18; the error is the second `*`, column 13
         assert_eq!(parse_failure("first ${x}\nsecond\nthird ${2 * * }"), (3, 13, 30));
-        let Error::ParseError { rendered, .. } = Template::parse("first ${x}\nsecond\nthird ${2 * * }").unwrap_err() else {
-            panic!("expected a parse error");
-        };
-        assert!(rendered.contains("3 | third ${2 * * }"), "{}", rendered);
+        let err = Template::parse("first ${x}\nsecond\nthird ${2 * * }").unwrap_err();
+        assert_eq!(err.location().unwrap().snippet, "3 | third ${2 * * }\n  |             ^");
     }
 
     #[test]
-    fn evaluation_failure_identifies_the_expression() {
+    fn evaluation_failure_is_located_at_the_failing_subexpression() {
         // ...........................012345678901234567890
         let t = Template::parse("${x} and ${missing}!").unwrap();
-        match t.evaluate(&Vars).unwrap_err() {
-            Error::InterpolationFailed { segment, offset, line, column, error } => {
-                assert_eq!(segment, 2);
-                assert!(matches!(t.segments()[segment], Segment::Expression { .. }));
-                assert_eq!(offset, 9);
-                assert_eq!((line, column), (1, 10));
-                assert!(matches!(*error, Error::ResolveFailed(ref name) if name == "missing"), "{:?}", error);
-            }
-            other => panic!("expected an interpolation failure, got: {:?}", other),
-        }
+        let err = t.evaluate(&Vars).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "missing"), "{:?}", err);
+        assert_eq!(position(&err), (1, 12, 11));
+        assert_eq!(err.location().unwrap().span(), 11..18);
     }
 
     #[test]
     fn evaluation_failure_on_a_later_line() {
         let t = Template::parse("${x}\n  é ${1 / 0}").unwrap();
         let err = t.evaluate(&Vars).unwrap_err();
-        let Error::InterpolationFailed { segment, offset, line, column, ref error } = err else {
-            panic!("expected an interpolation failure, got: {:?}", err);
-        };
-        // `é` is two bytes, one column
-        assert_eq!((segment, offset, line, column), (2, 10, 2, 5));
-        assert!(matches!(**error, Error::DivideByZero));
-        assert_eq!(err.to_string(), "evaluation failed in interpolation at line 2, column 5: divide by zero");
+        assert!(matches!(err.kind(), ErrorKind::DivideByZero));
+        // `é` is two bytes, one column; the error is at the `/`
+        assert_eq!(position(&err), (2, 9, 14));
+        assert_eq!(err.to_string(), "divide by zero at line 2, column 9\n2 |   é ${1 / 0}\n  |         ^");
     }
 
     #[test]
@@ -458,15 +447,7 @@ mod tests {
     fn scalars_only(value: &Value) -> Result<String> {
         match value {
             Value::Primitive(p) => Ok(p.to_string()),
-            other => Err(Error::TypeMismatch(format!("cannot interpolate a {}", other.type_name()))),
-        }
-    }
-
-    /// `(segment, offset, line, column, error)` of an interpolation failure.
-    fn located(err: Error) -> (usize, usize, usize, usize, Error) {
-        match err {
-            Error::InterpolationFailed { segment, offset, line, column, error } => (segment, offset, line, column, *error),
-            other => panic!("expected an interpolation failure, got: {:?}", other),
+            other => Err(ErrorKind::TypeMismatch(format!("cannot interpolate a {}", other.type_name())).into()),
         }
     }
 
@@ -480,28 +461,31 @@ mod tests {
     fn rejected_value_identifies_the_expression() {
         // ...........................01234567
         let t = Template::parse("a${x}b${[1, 2]}").unwrap();
-        let (segment, offset, line, column, error) = located(t.evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err());
-        assert_eq!((segment, offset, line, column), (3, 6, 1, 7));
-        assert!(matches!(t.segments()[segment], Segment::Expression { ref span, .. } if &t.source()[span.clone()] == "${[1, 2]}"));
+        let err = t.evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err();
+        assert_eq!(position(&err), (1, 7, 6));
+        // the whole `${...}`
+        assert!(matches!(t.segments()[3], Segment::Expression { ref span, .. } if *span == err.location().unwrap().span()));
         // the caller's error, unchanged
-        assert!(matches!(error, Error::TypeMismatch(ref m) if m == "cannot interpolate a list"), "{:?}", error);
+        assert!(matches!(err.kind(), ErrorKind::TypeMismatch(m) if m == "cannot interpolate a list"), "{:?}", err);
     }
 
     #[test]
     fn rejected_value_on_a_later_line() {
         let t = Template::parse("one ${x}\ntwo ${{'a': 1}}").unwrap();
-        let (segment, offset, line, column, _) = located(t.evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err());
-        assert_eq!((segment, offset, line, column), (3, 13, 2, 5));
+        let err = t.evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err();
+        assert_eq!(position(&err), (2, 5, 13));
+        assert_eq!(err.location().unwrap().snippet, "2 | two ${{'a': 1}}\n  |     ^^^^^^^^^^^");
     }
 
+    /// A render error located in some other source is relocated into this
+    /// template, keeping its kind.
     #[test]
-    fn rejection_is_reported_like_an_evaluation_failure() {
-        let t = Template::parse("${x}\n${y}").unwrap();
-        let evaluation = t.evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err();
-        let rendering = Template::parse("${x}\n${[1]}").unwrap().evaluate_rendered(&Vars, &STANDARD, scalars_only).unwrap_err();
-        let (e_seg, e_off, e_line, e_col, _) = located(evaluation);
-        let (r_seg, r_off, r_line, r_col, _) = located(rendering);
-        assert_eq!((e_seg, e_off, e_line, e_col), (r_seg, r_off, r_line, r_col));
+    fn located_render_errors_are_relocated() {
+        let elsewhere = Template::parse("0123456789 ${nope}").unwrap().evaluate(&Vars).unwrap_err();
+        let t = Template::parse("a ${x}").unwrap();
+        let err = t.evaluate_rendered(&Vars, &STANDARD, |_| Err(elsewhere.clone())).unwrap_err();
+        assert_eq!(err.kind(), elsewhere.kind());
+        assert_eq!(err.location().unwrap().span(), 2..6);
     }
 
     #[test]
@@ -538,9 +522,8 @@ mod tests {
                 Ok(v.to_string())
             })
             .unwrap_err();
-        let (segment, _, _, _, error) = located(err);
-        assert_eq!(segment, 1);
-        assert!(matches!(error, Error::ResolveFailed(_)), "{:?}", error);
+        assert_eq!(position(&err), (1, 7, 6));
+        assert!(matches!(err.kind(), ErrorKind::ResolveFailed(_)), "{:?}", err);
         // the failed expression's value never reached render, and evaluation stopped there
         assert_eq!(*seen.borrow(), ["10"]);
     }
@@ -556,10 +539,9 @@ mod tests {
         }
         let resolver = Counting(RefCell::new(Vec::new()));
         let t = Template::parse("${a}${b}${c}").unwrap();
-        let err = t.evaluate_rendered(&resolver, &STANDARD, |_| Err(Error::EvaluationFailed("no".into()))).unwrap_err();
-        let (segment, _, _, _, error) = located(err);
-        assert_eq!(segment, 0);
-        assert!(matches!(error, Error::EvaluationFailed(ref m) if m == "no"));
+        let err = t.evaluate_rendered(&resolver, &STANDARD, |_| Err(ErrorKind::Custom("no".into()).into())).unwrap_err();
+        assert_eq!(err.location().unwrap().span(), 0..4);
+        assert_eq!(err.kind(), &ErrorKind::Custom("no".into()));
         assert_eq!(*resolver.0.borrow(), ["a"]);
     }
 }

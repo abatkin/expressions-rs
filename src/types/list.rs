@@ -1,5 +1,5 @@
 use crate::types::coerce::Context;
-use crate::types::error::{Error, Result};
+use crate::types::error::{ErrorKind, Result};
 use crate::types::function;
 use crate::types::object::Object;
 use crate::types::primitive::Primitive;
@@ -37,11 +37,11 @@ impl Object for ListObject {
                 let base = self.list.clone();
                 Ok(function::new(Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
-                        return Err(Error::EvaluationFailed("expected 2 args".into()));
+                        return Err(ErrorKind::Custom("expected 2 args".into()).into());
                     }
                     let idx = match &args[0] {
                         Value::Primitive(Primitive::Int(i)) => *i,
-                        _ => return Err(Error::TypeMismatch("get expects int index".into())),
+                        _ => return Err(ErrorKind::TypeMismatch("get expects int index".into()).into()),
                     };
                     let len = base.len() as i64;
                     let eff = if idx < 0 { len + idx } else { idx };
@@ -57,16 +57,17 @@ impl Object for ListObject {
                     let joiner = if let Value::Primitive(Primitive::Str(s)) = arg {
                         s.clone()
                     } else {
-                        return Err(Error::TypeMismatch("join expects a string joiner".into()));
+                        return Err(ErrorKind::TypeMismatch("join expects a string joiner".into()).into());
                     };
                     let parts: Vec<String> = base.iter().map(|v| v.as_str_lossy()).collect();
                     Ok(Value::from(parts.join(&joiner)))
                 }))
             }
-            _ => Err(Error::UnknownMember {
+            _ => Err(ErrorKind::UnknownMember {
                 type_name: "list".into(),
                 member: name.to_string(),
-            }),
+            }
+            .into()),
         }
     }
 
@@ -74,7 +75,7 @@ impl Object for ListObject {
         let len = self.list.len() as i64;
         let eff = if index < 0 { len + index } else { index };
         if eff < 0 || eff >= len {
-            return Err(Error::IndexOutOfBounds { index, len: self.list.len() });
+            return Err(ErrorKind::IndexOutOfBounds { index, len: self.list.len() }.into());
         }
         Ok(self.list[eff as usize].clone())
     }

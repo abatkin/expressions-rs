@@ -1,4 +1,4 @@
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, ErrorKind, Result};
 pub(crate) use crate::types::object::Object;
 use crate::types::primitive::Primitive;
 use crate::types::string_members::get_string_member;
@@ -33,10 +33,11 @@ impl Value {
         match self {
             Value::Primitive(Primitive::Str(s)) => get_string_member(s, name),
             Value::Object(obj) => obj.get_member(name),
-            _ => Err(Error::UnknownMember {
+            _ => Err(ErrorKind::UnknownMember {
                 type_name: self.type_name().into(),
                 member: name.to_string(),
-            }),
+            }
+            .into()),
         }
     }
 }
@@ -105,24 +106,24 @@ impl From<&str> for Value {
 impl TryFrom<Value> for i64 {
     type Error = Error;
     fn try_from(v: Value) -> Result<Self> {
-        if let Value::Primitive(p) = v { p.try_into() } else { Err(Error::TypeMismatch("expected int".into())) }
+        if let Value::Primitive(p) = v { p.try_into() } else { Err(ErrorKind::TypeMismatch("expected int".into()).into()) }
     }
 }
 impl TryFrom<Value> for f64 {
     type Error = Error;
     fn try_from(v: Value) -> Result<Self> {
-        if let Value::Primitive(p) = v { p.try_into() } else { Err(Error::TypeMismatch("expected float".into())) }
+        if let Value::Primitive(p) = v { p.try_into() } else { Err(ErrorKind::TypeMismatch("expected float".into()).into()) }
     }
 }
 impl TryFrom<Value> for bool {
     type Error = Error;
     fn try_from(v: Value) -> Result<Self> {
-        if let Value::Primitive(p) = v { p.try_into() } else { Err(Error::TypeMismatch("expected bool".into())) }
+        if let Value::Primitive(p) = v { p.try_into() } else { Err(ErrorKind::TypeMismatch("expected bool".into()).into()) }
     }
 }
 impl TryFrom<Value> for String {
     type Error = Error;
     fn try_from(v: Value) -> Result<Self> {
-        if let Value::Primitive(p) = v { p.try_into() } else { Err(Error::TypeMismatch("expected string".into())) }
+        if let Value::Primitive(p) = v { p.try_into() } else { Err(ErrorKind::TypeMismatch("expected string".into()).into()) }
     }
 }
