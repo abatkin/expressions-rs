@@ -7,9 +7,11 @@
 //! the input nests; [`ParseOptions::max_depth`] bounds the work and memory a
 //! deep input costs, not the native stack.
 
-use crate::types::error::{Error, ErrorKind, Result};
+mod lexer;
+
+use crate::types::error::{Error, Result};
 use crate::types::expression::{BinaryOp, Expression, Node, NodeId, NodeKind, UnaryOp};
-use crate::types::primitive::Primitive;
+use lexer::{Lexer, POWER, Tok, Token, parse_error};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -34,7 +36,7 @@ pub struct ParseOptions {
     /// one precedence level adds one to its deepest operand. For example,
     /// `a + b - c` has depth two and `a + b * c` has depth three.
     /// Each unary or postfix operation, list, dictionary, and pair of
-    /// parentheses adds one level. Parsing fails with [`ErrorKind::Parse`]
+    /// parentheses adds one level. Parsing fails with [`ErrorKind::Parse`](crate::types::error::ErrorKind::Parse)
     /// at the first point past the limit.
     ///
     /// Parsing, evaluating and dropping an [`Expression`] do not recurse, so the
@@ -84,12 +86,7 @@ pub(crate) enum Rule {
 pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, options: &ParseOptions) -> Result<(Expression, usize)> {
     let delimited = rule == Rule::DelimitedExpr;
     let mut parser = Parser {
-        lexer: Lexer {
-            src: source,
-            pos: offset,
-            delimited,
-            peeked: None,
-        },
+        lexer: Lexer::new(source, offset, delimited),
         max_depth: options.max_depth,
         nodes: Vec::new(),
         frames: Vec::new(),
@@ -97,272 +94,6 @@ pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, optio
     let end = parser.run()?;
     debug_assert!(parser.frames.is_empty());
     Ok((Expression::from_nodes(source.clone(), parser.nodes), end - offset))
-}
-
-/// A parse error at bytes `span` of `source`.
-fn parse_error(source: &str, span: Range<usize>, message: String) -> Error {
-    Error::from(ErrorKind::Parse(message)).located(source, span)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tok {
-    Int,
-    Float,
-    Str,
-    Ident,
-    True,
-    False,
-    Bang,
-    Minus,
-    Plus,
-    Star,
-    Slash,
-    Percent,
-    Caret,
-    EqEq,
-    NotEq,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    AndAnd,
-    OrOr,
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    LBrace,
-    RBrace,
-    Comma,
-    Colon,
-    Dot,
-    /// The end of the source.
-    End,
-}
-
-impl Tok {
-    /// Whether an operand can start with this token.
-    fn starts_operand(self) -> bool {
-        matches!(self, Tok::Bang | Tok::Minus) || self.starts_primary()
-    }
-
-    /// Whether a literal, variable or bracketed expression can start with this token.
-    fn starts_primary(self) -> bool {
-        matches!(self, Tok::Int | Tok::Float | Tok::Str | Tok::Ident | Tok::True | Tok::False | Tok::LParen | Tok::LBracket | Tok::LBrace)
-    }
-
-    /// As a binary operator: the operation (`None` for `^`) and its precedence,
-    /// higher binding tighter.
-    fn infix(self) -> Option<(Option<BinaryOp>, u8)> {
-        Some(match self {
-            Tok::OrOr => (Some(BinaryOp::Or), 1),
-            Tok::AndAnd => (Some(BinaryOp::And), 2),
-            Tok::EqEq => (Some(BinaryOp::Eq), 3),
-            Tok::NotEq => (Some(BinaryOp::Ne), 3),
-            Tok::Lt => (Some(BinaryOp::Lt), 4),
-            Tok::Le => (Some(BinaryOp::Le), 4),
-            Tok::Gt => (Some(BinaryOp::Gt), 4),
-            Tok::Ge => (Some(BinaryOp::Ge), 4),
-            Tok::Plus => (Some(BinaryOp::Add), 5),
-            Tok::Minus => (Some(BinaryOp::Sub), 5),
-            Tok::Star => (Some(BinaryOp::Mul), 6),
-            Tok::Slash => (Some(BinaryOp::Div), 6),
-            Tok::Percent => (Some(BinaryOp::Mod), 6),
-            Tok::Caret => (None, POWER),
-            _ => return None,
-        })
-    }
-}
-
-/// The precedence of `^`, the tightest-binding binary operator.
-const POWER: u8 = 7;
-
-#[derive(Clone, Copy, Debug)]
-struct Token {
-    tok: Tok,
-    /// Byte offsets into the whole source.
-    start: usize,
-    end: usize,
-}
-
-impl Token {
-    fn span(&self) -> Range<usize> {
-        self.start..self.end
-    }
-}
-
-/// Splits the source into tokens, one at a time, skipping whitespace and
-/// comments. Lazy, so a template's text after an interpolation is never read
-/// as tokens.
-struct Lexer<'a> {
-    /// The whole source; positions are offsets into it.
-    src: &'a str,
-    pos: usize,
-    /// Inside `${...}`, where a comment also ends at `}`.
-    delimited: bool,
-    peeked: Option<Token>,
-}
-
-impl Lexer<'_> {
-    fn peek(&mut self) -> Result<Token> {
-        match self.peeked {
-            Some(token) => Ok(token),
-            None => {
-                let token = self.lex()?;
-                self.peeked = Some(token);
-                Ok(token)
-            }
-        }
-    }
-
-    fn next(&mut self) -> Result<Token> {
-        let token = self.peek()?;
-        self.peeked = None;
-        Ok(token)
-    }
-
-    fn text(&self, token: Token) -> &str {
-        &self.src[token.span()]
-    }
-
-    /// Skips spaces, tabs, line breaks and comments.
-    ///
-    /// A line break is `"\n"` or `"\r\n"`. A lone `"\r"` is not one, and so is
-    /// not whitespace either: lines are counted by `"\n"`, so accepting it would
-    /// put the line an error reports out of step with what the user sees.
-    ///
-    /// A comment runs from `//` to the next line break, or inside `${...}` to
-    /// the next `}` if that comes first; the line break or `}` is not part of it.
-    fn skip_trivia(&mut self) {
-        let b = self.src.as_bytes();
-        loop {
-            match b.get(self.pos) {
-                Some(b' ' | b'\t' | b'\n') => self.pos += 1,
-                Some(b'\r') if b.get(self.pos + 1) == Some(&b'\n') => self.pos += 2,
-                Some(b'/') if b.get(self.pos + 1) == Some(&b'/') => {
-                    self.pos += 2;
-                    // Stops only at ASCII bytes or the end, so always on a character boundary.
-                    while let Some(&c) = b.get(self.pos) {
-                        let line_break = c == b'\n' || (c == b'\r' && b.get(self.pos + 1) == Some(&b'\n'));
-                        if line_break || (self.delimited && c == b'}') {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                }
-                _ => return,
-            }
-        }
-    }
-
-    fn lex(&mut self) -> Result<Token> {
-        self.skip_trivia();
-        let b = self.src.as_bytes();
-        let start = self.pos;
-        let at = |i: usize| b.get(start + i).copied();
-        let Some(c) = at(0) else {
-            return Ok(Token { tok: Tok::End, start, end: start });
-        };
-        let (tok, len) = match c {
-            b'0'..=b'9' => return Ok(self.number()),
-            b'.' if at(1).is_some_and(|c| c.is_ascii_digit()) => return Ok(self.number()),
-            b'\'' | b'"' => return self.string(),
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let len = b[start..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).unwrap_or(b.len() - start);
-                let tok = match &self.src[start..start + len] {
-                    "true" => Tok::True,
-                    "false" => Tok::False,
-                    _ => Tok::Ident,
-                };
-                (tok, len)
-            }
-            b'(' => (Tok::LParen, 1),
-            b')' => (Tok::RParen, 1),
-            b'[' => (Tok::LBracket, 1),
-            b']' => (Tok::RBracket, 1),
-            b'{' => (Tok::LBrace, 1),
-            b'}' => (Tok::RBrace, 1),
-            b',' => (Tok::Comma, 1),
-            b':' => (Tok::Colon, 1),
-            b'.' => (Tok::Dot, 1),
-            b'+' => (Tok::Plus, 1),
-            b'-' => (Tok::Minus, 1),
-            b'*' => (Tok::Star, 1),
-            b'/' => (Tok::Slash, 1),
-            b'%' => (Tok::Percent, 1),
-            b'^' => (Tok::Caret, 1),
-            b'!' if at(1) == Some(b'=') => (Tok::NotEq, 2),
-            b'!' => (Tok::Bang, 1),
-            b'=' if at(1) == Some(b'=') => (Tok::EqEq, 2),
-            b'<' if at(1) == Some(b'=') => (Tok::Le, 2),
-            b'<' => (Tok::Lt, 1),
-            b'>' if at(1) == Some(b'=') => (Tok::Ge, 2),
-            b'>' => (Tok::Gt, 1),
-            b'&' if at(1) == Some(b'&') => (Tok::AndAnd, 2),
-            b'|' if at(1) == Some(b'|') => (Tok::OrOr, 2),
-            _ => {
-                let c = self.src[start..].chars().next().expect("not at the end");
-                return Err(parse_error(self.src, start..start + c.len_utf8(), format!("unexpected character {:?}", c)));
-            }
-        };
-        self.pos = start + len;
-        Ok(Token { tok, start, end: self.pos })
-    }
-
-    /// An integer (`12`) or a float (`1.5`, `.5`, `1e10`, `1.5e-3`). A point
-    /// must have digits after it, and an exponent at least one digit, or they
-    /// are not part of the number.
-    fn number(&mut self) -> Token {
-        let b = self.src.as_bytes();
-        let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
-        let digits = |mut i: usize| {
-            while digit(i) {
-                i += 1;
-            }
-            i
-        };
-        let start = self.pos;
-        let mut end = digits(start);
-        let mut float = false;
-        if b.get(end) == Some(&b'.') && digit(end + 1) {
-            end = digits(end + 1);
-            float = true;
-        }
-        if matches!(b.get(end), Some(b'e' | b'E')) {
-            let sign = usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
-            if digit(end + 1 + sign) {
-                end = digits(end + 1 + sign);
-                float = true;
-            }
-        }
-        self.pos = end;
-        Token {
-            tok: if float { Tok::Float } else { Tok::Int },
-            start,
-            end,
-        }
-    }
-
-    /// A string literal, quotes included. Escapes are only skipped over here, so
-    /// that an escaped quote does not end the literal; [`unescape_string`]
-    /// interprets them.
-    fn string(&mut self) -> Result<Token> {
-        let b = self.src.as_bytes();
-        let start = self.pos;
-        let quote = b[start];
-        // Only ASCII bytes are compared, so `end` stays on a character boundary.
-        let mut end = start + 1;
-        loop {
-            match b.get(end) {
-                None => return Err(parse_error(self.src, start..start + 1, "unterminated string literal".to_string())),
-                Some(&c) if c == quote => break,
-                Some(b'\\') if b.get(end + 1).is_some_and(|&c| c == b'n' || c == b'\\' || c == quote) => end += 2,
-                Some(_) => end += 1,
-            }
-        }
-        self.pos = end + 1;
-        Ok(Token { tok: Tok::Str, start, end: self.pos })
-    }
 }
 
 /// A node and its depth, counted as [`ParseOptions::max_depth`] counts it.
@@ -461,7 +192,7 @@ impl Parser<'_> {
     /// interpolation.
     fn finish(&mut self) -> Result<usize> {
         let token = self.lexer.next()?;
-        match (self.lexer.delimited, token.tok) {
+        match (self.lexer.delimited(), token.tok) {
             (false, Tok::End) | (true, Tok::RBrace) => Ok(token.end),
             (false, _) => Err(self.expected("an operator or the end of the expression", token)),
             (true, _) => Err(self.expected("an operator or '}'", token)),
@@ -472,7 +203,7 @@ impl Parser<'_> {
     fn check(&self, depth: usize, at: usize) -> Result<()> {
         if depth > self.max_depth {
             let message = format!("expression is nested too deeply (the limit is {} levels)", self.max_depth);
-            return Err(parse_error(self.lexer.src, at..at, message));
+            return Err(parse_error(self.lexer.source(), at..at, message));
         }
         Ok(())
     }
@@ -485,7 +216,7 @@ impl Parser<'_> {
             Tok::Str => "a string".to_string(),
             _ => format!("'{}'", self.lexer.text(found)),
         };
-        parse_error(self.lexer.src, found.span(), format!("expected {}, found {}", what, found_text))
+        parse_error(self.lexer.source(), found.span(), format!("expected {}, found {}", what, found_text))
     }
 
     /// The next token, which must be `tok`.
@@ -547,21 +278,15 @@ impl Parser<'_> {
         self.frames.push(Frame::Operand { outer, unary, start });
         let inner = primary_outer + 1;
 
-        let literal = |parser: &mut Self, kind| Ok(Step::Value((parser.push(kind, token.span()), 1)));
+        let leaf = |parser: &mut Self, kind| Ok(Step::Value((parser.push(kind, token.span()), 1)));
         match token.tok {
-            Tok::Int | Tok::Float => {
-                let number = self.number(token)?;
-                literal(self, NodeKind::Literal(number))
+            Tok::Int | Tok::Float | Tok::Str | Tok::True | Tok::False => {
+                let value = self.lexer.literal(token)?;
+                leaf(self, NodeKind::Literal(value))
             }
-            Tok::Str => {
-                let s = unescape_string(self.lexer.src, token.span())?;
-                literal(self, NodeKind::Literal(Primitive::Str(s)))
-            }
-            Tok::True => literal(self, NodeKind::Literal(Primitive::Bool(true))),
-            Tok::False => literal(self, NodeKind::Literal(Primitive::Bool(false))),
             Tok::Ident => {
                 let name = self.lexer.text(token).into();
-                literal(self, NodeKind::Var(name))
+                leaf(self, NodeKind::Var(name))
             }
             Tok::LParen => {
                 self.frames.push(Frame::Group { start });
@@ -805,55 +530,12 @@ impl Parser<'_> {
         };
         (self.push(kind, start..end), depth)
     }
-
-    fn number(&self, token: Token) -> Result<Primitive> {
-        let s = self.lexer.text(token);
-        let error = |message| parse_error(self.lexer.src, token.span(), message);
-        if token.tok == Tok::Int {
-            s.parse().map(Primitive::Int).map_err(|_| error(format!("integer literal out of range for a 64-bit signed integer: {}", s)))
-        } else {
-            s.parse().map(Primitive::Float).map_err(|_| error(format!("invalid float literal: {}", s)))
-        }
-    }
-}
-
-/// The value of the string literal at bytes `span` of `source`, quotes included.
-fn unescape_string(source: &str, span: Range<usize>) -> Result<String> {
-    // The lexer guarantees matching single-byte quotes around the contents.
-    let src = &source[span.clone()];
-    let escape_char = src.chars().next().unwrap();
-    let inner = &src[1..src.len() - 1];
-    // Offsets from `char_indices` are into `inner`, so shift past the open quote to
-    // point at the backslash in the source.
-    let inner_start = span.start + 1;
-
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, '\\')) => out.push('\\'),
-                Some((_, next)) if next == escape_char => out.push(escape_char),
-                next => {
-                    let message = match next {
-                        Some((_, next)) => format!("unknown escape sequence: \\{}", next),
-                        None => "string literal ends in a trailing backslash".to_string(),
-                    };
-                    let at = inner_start + i;
-                    return Err(parse_error(source, at..at, message));
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::error::ErrorKind;
     use crate::types::expression::tests::structure;
 
     /// The structure of `input`, parsed as an expression.
@@ -959,55 +641,15 @@ mod tests {
         assert_eq!(parsed("x.true"), "x.true");
         assert_eq!(parsed("x.false.length"), "x.false.length");
         assert_eq!(parsed("true_ || false"), "(true_ || false)");
-    }
-
-    /// A point needs digits after it, and an exponent at least one digit, or they
-    /// are not part of the number.
-    #[test]
-    fn number_literals() {
-        for (input, expected) in [
-            ("12", "12"),
-            ("1.5", "1.5"),
-            (".5", "0.5"),
-            ("1e3", "1000.0"),
-            ("1.5E-3", "0.0015"),
-            (".5e+1", "5.0"),
-            ("1.e5", "1.e5"),
-            ("1.5.length", "1.5.length"),
-        ] {
-            assert_eq!(parsed(input), expected, "input: {:?}", input);
-        }
-        assert!(parse_expression("1e").is_err());
-        assert!(parse_expression("1.").is_err());
+        assert_eq!(parsed("trueish && (true)"), "(trueish && group(true))");
+        // a boundary that is not part of a word still ends the literal
+        assert_eq!(parsed("true.length"), "true.length");
     }
 
     #[test]
     fn positions_count_lines_and_are_columns_within_them() {
         let (line, column, offset, _) = parse_failure("1 +\n2 * * 3");
         assert_eq!((line, column, offset), (2, 5, 8));
-    }
-
-    /// A line break is `\n` or `\r\n`, never a lone `\r`, which error positions
-    /// do not count as one. Accepting it would put the reported line out of step
-    /// with the line the parser is actually on.
-    #[test]
-    fn a_lone_carriage_return_is_not_whitespace() {
-        let (line, column, offset, _) = parse_failure("1 +\r2");
-        assert_eq!((line, column, offset), (1, 4, 3));
-
-        // And so does not end a comment, which runs to the end of the input.
-        assert!(parse_expression("1 + // c\r2").is_err());
-        assert!(parse_expression("1 + // c\r\n2").is_ok());
-        assert!(parse_expression("1 + // c\n2").is_ok());
-    }
-
-    /// What counts as a line break between tokens does not change what a string
-    /// literal holds: raw line breaks inside one, including a lone `\r`, are kept.
-    #[test]
-    fn raw_line_breaks_in_string_literals_are_preserved() {
-        for (input, expected) in [("'a\rb'", "a\rb"), ("'a\nb'", "a\nb")] {
-            assert_eq!(parsed(input), format!("{:?}", expected), "input: {:?}", input);
-        }
     }
 
     /// Both accepted terminators have to count, and both have to leave the reported
@@ -1026,57 +668,6 @@ mod tests {
     fn rendered_diagram_splits_on_newlines() {
         let err = parse_expression("1 +\r\n2 * * 3").unwrap_err();
         assert_eq!(err.location().unwrap().snippet, "2 | 2 * * 3\n  |     ^");
-    }
-
-    /// A literal too large for an `i64` is a user error, not an internal one.
-    #[test]
-    fn integer_overflow_points_at_the_literal() {
-        let (line, column, _, message) = parse_failure("1 + 99999999999999999999");
-        assert_eq!((line, column), (1, 5));
-        assert!(message.starts_with("integer literal out of range"), "{}", message);
-    }
-
-    /// `primary` tries `boolean` before `ident`, so the boolean literals need a
-    /// trailing word boundary or every identifier starting with one of them is a
-    /// parse error.
-    #[test]
-    fn identifiers_may_start_with_a_boolean_literal() {
-        for name in ["trueish", "true_", "true1", "falsey", "false_value", "false2"] {
-            let expr = parse_expression(name).unwrap_or_else(|e| panic!("{:?}: {}", name, e));
-            assert!(matches!(&expr.node(expr.root()).kind, NodeKind::Var(v) if &**v == name), "input: {:?}", name);
-        }
-
-        // and the literals themselves still parse as literals
-        let literal = |src: &str| {
-            let expr = parse_expression(src).unwrap();
-            matches!(expr.node(expr.root()).kind, NodeKind::Literal(Primitive::Bool(_)))
-        };
-        assert!(literal("true"));
-        assert!(literal("false"));
-        assert_eq!(parsed("(true)"), "group(true)");
-
-        // a boundary that is not alphanumeric still ends the literal
-        assert_eq!(parsed("true.length"), "true.length");
-    }
-
-    #[test]
-    fn unknown_escape_points_at_the_backslash() {
-        let (line, column, offset, message) = parse_failure(r"'a\tb'");
-        assert_eq!((line, column, offset), (1, 3, 2));
-        assert_eq!(message, r"unknown escape sequence: \t");
-    }
-
-    #[test]
-    fn test_comments_in_string() {
-        assert_eq!(parsed("'a // not a comment'"), r#""a // not a comment""#);
-    }
-
-    /// Outside an interpolation there is no "}" to stop at, so a comment still runs
-    /// to the end of the line.
-    #[test]
-    fn top_level_comments_do_not_end_at_a_brace() {
-        assert_eq!(parsed("1 // a } b"), "1");
-        assert_eq!(parsed("{'a': 1 // }\n}"), parsed("{'a': 1}"));
     }
 
     /// Depth as `ParseOptions::max_depth` documents it: each input parses at
