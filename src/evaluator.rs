@@ -69,7 +69,7 @@ fn compare_numbers(a: Number, b: Number) -> Option<std::cmp::Ordering> {
 
 /// A step of [`Evaluator::evaluate`].
 #[derive(Clone, Copy)]
-enum Task {
+enum EvalStep {
     /// Evaluate the node, leaving its value on top of the value stack.
     Eval(NodeId),
     /// Apply the node's operation to its operands, on top of the value stack.
@@ -131,7 +131,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     /// and functions it calls out to need whatever stack they use themselves.
     pub fn evaluate(&self, expr: &Expression) -> Result<Value> {
         // What remains to do, last first.
-        let mut tasks = vec![Task::Eval(expr.root())];
+        let mut steps = vec![EvalStep::Eval(expr.root())];
         // Operands evaluated so far, each on top of those to its left.
         let mut values: Vec<Value> = Vec::new();
         // Dictionaries being built, innermost on top. Entries go in as soon as
@@ -139,42 +139,42 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         // is released straight away.
         let mut dicts: Vec<BTreeMap<String, Value>> = Vec::new();
 
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Eval(id) => match &expr.node(id).kind {
+        while let Some(step) = steps.pop() {
+            match step {
+                EvalStep::Eval(id) => match &expr.node(id).kind {
                     NodeKind::Literal(p) => values.push(Value::Primitive(p.clone())),
                     NodeKind::Var(name) => values.push(self.eval_var(name)?),
-                    NodeKind::Group(inner) => tasks.push(Task::Eval(*inner)),
+                    NodeKind::Group(inner) => steps.push(EvalStep::Eval(*inner)),
                     NodeKind::List(items) => {
-                        tasks.push(Task::Apply(id));
-                        tasks.extend(items.iter().rev().map(|&item| Task::Eval(item)));
+                        steps.push(EvalStep::Apply(id));
+                        steps.extend(items.iter().rev().map(|&item| EvalStep::Eval(item)));
                     }
                     NodeKind::Dict(pairs) => {
                         dicts.push(BTreeMap::new());
-                        tasks.push(Task::FinishDict);
+                        steps.push(EvalStep::FinishDict);
                         for &(key, value) in pairs.iter().rev() {
-                            tasks.extend([Task::InsertEntry, Task::Eval(value), Task::Eval(key)]);
+                            steps.extend([EvalStep::InsertEntry, EvalStep::Eval(value), EvalStep::Eval(key)]);
                         }
                     }
-                    NodeKind::Member { object, .. } => tasks.extend([Task::Apply(id), Task::Eval(*object)]),
-                    NodeKind::Index { object, index } => tasks.extend([Task::Apply(id), Task::Eval(*index), Task::Eval(*object)]),
+                    NodeKind::Member { object, .. } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*object)]),
+                    NodeKind::Index { object, index } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*index), EvalStep::Eval(*object)]),
                     NodeKind::Call { callee, args } => {
-                        tasks.push(Task::Apply(id));
-                        tasks.extend(args.iter().rev().map(|&arg| Task::Eval(arg)));
-                        tasks.push(Task::Eval(*callee));
+                        steps.push(EvalStep::Apply(id));
+                        steps.extend(args.iter().rev().map(|&arg| EvalStep::Eval(arg)));
+                        steps.push(EvalStep::Eval(*callee));
                     }
-                    NodeKind::Unary { operand, .. } => tasks.extend([Task::Apply(id), Task::Eval(*operand)]),
-                    NodeKind::Binary { first, .. } => tasks.extend([Task::Binary(id, 0), Task::Eval(*first)]),
+                    NodeKind::Unary { operand, .. } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*operand)]),
+                    NodeKind::Binary { first, .. } => steps.extend([EvalStep::Binary(id, 0), EvalStep::Eval(*first)]),
                     NodeKind::Power(operands) => {
-                        tasks.push(Task::Apply(id));
-                        tasks.extend(operands.iter().rev().map(|&operand| Task::Eval(operand)));
+                        steps.push(EvalStep::Apply(id));
+                        steps.extend(operands.iter().rev().map(|&operand| EvalStep::Eval(operand)));
                     }
                 },
-                Task::Apply(id) => {
+                EvalStep::Apply(id) => {
                     let value = self.apply(&expr.node(id).kind, &mut values)?;
                     values.push(value);
                 }
-                Task::InsertEntry => {
+                EvalStep::InsertEntry => {
                     let value = pop(&mut values);
                     let Value::Primitive(Primitive::Str(key)) = pop(&mut values) else {
                         return Err(Error::TypeMismatch("dict key must be a string".into()));
@@ -182,33 +182,33 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     // duplicates allowed: last wins
                     dicts.last_mut().expect("a dictionary being built").insert(key, value);
                 }
-                Task::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
-                Task::Binary(id, i) => {
+                EvalStep::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
+                EvalStep::Binary(id, i) => {
                     let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
-                        unreachable!("Task::Binary names a binary node");
+                        unreachable!("EvalStep::Binary names a binary node");
                     };
                     // past the last operator, the value on top is the result
                     let Some(&(op, right)) = rest.get(i) else { continue };
                     match op {
                         BinaryOp::Or | BinaryOp::And => {
                             let left = self.context.to_bool(&pop(&mut values))?;
-                            tasks.push(Task::Binary(id, i + 1));
+                            steps.push(EvalStep::Binary(id, i + 1));
                             // `true || ...` and `false && ...` are settled by the left
                             if left == (op == BinaryOp::Or) {
                                 values.push(Value::from(left));
                             } else {
-                                tasks.extend([Task::ToBool, Task::Eval(right)]);
+                                steps.extend([EvalStep::ToBool, EvalStep::Eval(right)]);
                             }
                         }
-                        _ => tasks.extend([Task::Binary(id, i + 1), Task::ApplyBinary(op), Task::Eval(right)]),
+                        _ => steps.extend([EvalStep::Binary(id, i + 1), EvalStep::ApplyBinary(op), EvalStep::Eval(right)]),
                     }
                 }
-                Task::ApplyBinary(op) => {
+                EvalStep::ApplyBinary(op) => {
                     let right = pop(&mut values);
                     let left = pop(&mut values);
                     values.push(self.apply_binary(op, left, right)?);
                 }
-                Task::ToBool => {
+                EvalStep::ToBool => {
                     let value = self.context.to_bool(&pop(&mut values))?;
                     values.push(Value::from(value));
                 }
@@ -270,7 +270,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                 Ok(value)
             }
             NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Dict(_) | NodeKind::Binary { .. } => {
-                unreachable!("evaluated without Task::Apply")
+                unreachable!("evaluated without EvalStep::Apply")
             }
         }
     }

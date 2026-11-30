@@ -17,6 +17,10 @@ use crate::types::value::Value;
 /// holds one per `${...}`. An `Expression` keeps the text it was parsed from, and
 /// is cheap to clone and safe to share between threads.
 ///
+/// Evaluating or dropping one does not recurse, however deeply it nests, so it
+/// needs only a small, fixed amount of native stack. Resolvers, objects and
+/// functions it calls need whatever stack they use themselves.
+///
 /// ```
 /// use simple_expressions::evaluator::VariableResolver;
 /// use simple_expressions::types::expression::Expression;
