@@ -105,7 +105,7 @@ impl Template {
             // they would be relative to the slice, earlier and possibly on the
             // wrong line.
             let start = dollar + 2;
-            let (expr, consumed) = parser::parse_internal(&source, start, parser::Rule::delimited_expr, options)?;
+            let (expr, consumed) = parser::parse_internal(&source, start, parser::Rule::DelimitedExpr, options)?;
             let end = start + consumed;
             segments.push(Segment::Expression { expr, span: dollar..end });
             pos = end;
@@ -348,6 +348,61 @@ mod tests {
         // ..........................01234567890
         assert_eq!(parse_failure("a ${// c} lost\nx} b"), (1, 9, 8));
         assert_eq!(parse_failure("a ${ // c} lost\nx} b"), (1, 10, 9));
+    }
+
+    /// Each segment: an expression's text with the span of its whole `${...}`,
+    /// or literal text.
+    fn shape(t: &Template) -> Vec<(&str, Option<Range<usize>>)> {
+        t.segments()
+            .iter()
+            .map(|s| match s {
+                Segment::Literal(text) => (text.as_str(), None),
+                Segment::Expression { expr, span } => (expr.as_str(), Some(span.clone())),
+            })
+            .collect()
+    }
+
+    /// An interpolation ends at the `}` that closes it, and the template's text
+    /// resumes right after.
+    #[test]
+    fn interpolations_end_at_their_closing_brace() {
+        // a comment that runs up to the closing `}`
+        // ............................01234567890123
+        let t = Template::parse("a ${x // note} b").unwrap();
+        assert_eq!(shape(&t), [("a ", None), ("x", Some(2..14)), (" b", None)]);
+        assert_eq!(t.evaluate(&Vars).unwrap(), "a 10 b");
+
+        // a quoted `}` is string data
+        // ............................012345
+        let t = Template::parse("${'}'} tail").unwrap();
+        assert_eq!(shape(&t), [("'}'", Some(0..6)), (" tail", None)]);
+        assert_eq!(t.evaluate(&Vars).unwrap(), "} tail");
+
+        // nested dictionaries close their own braces, then the interpolation's
+        // ............................012345678901234567
+        let t = Template::parse("${{'a': {'b': 1}}} text}").unwrap();
+        assert_eq!(shape(&t), [("{'a': {'b': 1}}", Some(0..18)), (" text}", None)]);
+        let t = Template::parse("${{'a': {'b': x}}['a']['b']}}").unwrap();
+        assert_eq!(shape(&t), [("{'a': {'b': x}}['a']['b']", Some(0..28)), ("}", None)]);
+        assert_eq!(t.evaluate(&Vars).unwrap(), "10}");
+    }
+
+    /// A syntax error in an interpolation that spans lines is located in the
+    /// template, on the line where it is.
+    #[test]
+    fn syntax_error_in_a_multiline_interpolation() {
+        let input = "Dear ${name},\n  total: ${x +\n    2 * * 3\n  } due";
+        let err = Template::parse(input).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Parse(m) if m == "expected an expression, found '*'"), "{:?}", err);
+        assert_eq!(position(&err), (3, 9, input.find("* 3").unwrap()));
+        assert_eq!(err.location().unwrap().snippet, "3 |     2 * * 3\n  |         ^");
+
+        // and an unclosed one, at the end of the template
+        let input = "a ${x}\nb ${[1,\n  2]";
+        let err = Template::parse(input).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Parse(m) if m == "expected an operator or '}', found the end of the input"), "{:?}", err);
+        assert_eq!(position(&err), (3, 5, input.len()));
+        assert_eq!(err.location().unwrap().snippet, "3 |   2]\n  |     ^");
     }
 
     #[test]

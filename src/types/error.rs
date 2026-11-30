@@ -171,7 +171,7 @@ impl Location {
 
         let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
         let line_end = source[offset..].find('\n').map_or(source.len(), |i| offset + i);
-        // The grammar treats "\r\n" as one line break, so the "\r" is not part of the line.
+        // The parser treats "\r\n" as one line break, so the "\r" is not part of the line.
         let text = source[line_start..line_end].strip_suffix('\r').unwrap_or(&source[line_start..line_end]);
         let text_end = line_start + text.len();
 
