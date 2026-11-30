@@ -163,19 +163,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Location {
-    /// The location of bytes `span` of `source`. Out-of-range offsets are clamped
-    /// to the source, and offsets that fall inside a character are moved back to
-    /// its start.
+    /// The location of bytes `span` of `source`, which must lie on character
+    /// boundaries within it, as spans from the parser do.
     pub(crate) fn new(source: &str, span: Range<usize>) -> Self {
-        let floor = |mut i: usize| {
-            i = i.min(source.len());
-            while !source.is_char_boundary(i) {
-                i -= 1;
-            }
-            i
-        };
-        let offset = floor(span.start);
-        let end = floor(span.end).max(offset);
+        let Range { start: offset, end } = span;
         let (line, column) = line_col(source, offset);
 
         let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
