@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::Range;
 
 use thiserror::Error as ThisError;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What went wrong, with where it went wrong when that is known.
 ///
@@ -14,8 +15,8 @@ use thiserror::Error as ThisError;
 /// Host code (resolvers, functions, objects and render callbacks) returns an
 /// error without a location, usually by converting an [`ErrorKind`] with `into()`.
 /// The evaluator then locates it at the call, lookup or interpolation that
-/// produced it, keeping the kind and its payload unchanged. An error that already
-/// has a location keeps it.
+/// produced it, keeping the kind and its payload unchanged. Any location it
+/// already had, which would be in some other source, is replaced.
 ///
 /// ```
 /// use simple_expressions::evaluator::{evaluate, VariableResolver};
@@ -100,8 +101,9 @@ pub struct Location {
     pub line: usize,
     /// 1-based column of `offset`, in characters.
     pub column: usize,
-    /// The source line containing `offset`, with a caret under the failing text,
-    /// in two lines:
+    /// The source line containing `offset`, with a caret under the failing text
+    /// (aligned by display width, so wide characters take two cells), in two
+    /// lines:
     ///
     /// ```text
     /// 2 | é ${missing}
@@ -133,12 +135,10 @@ impl Error {
         self.location.as_deref()
     }
 
-    /// This error, located at bytes `span` of `source` unless it already has a
-    /// location.
+    /// This error, located at bytes `span` of `source` instead of wherever it
+    /// was before.
     pub(crate) fn located(mut self, source: &str, span: Range<usize>) -> Self {
-        if self.location.is_none() {
-            self.location = Some(Box::new(Location::new(source, span)));
-        }
+        self.location = Some(Box::new(Location::new(source, span)));
         self
     }
 }
@@ -175,9 +175,10 @@ impl Location {
         let text = source[line_start..line_end].strip_suffix('\r').unwrap_or(&source[line_start..line_end]);
         let text_end = line_start + text.len();
 
-        // Tabs are kept, so the caret lines up however wide the terminal draws them.
-        let pad: String = source[line_start..offset].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
-        let underlined = source[offset.min(text_end)..end.min(text_end)].chars().count().max(1);
+        // Padded and underlined by display width, so the caret lines up under
+        // wide characters. Tabs are kept, however wide the terminal draws them.
+        let pad: String = source[line_start..offset].chars().map(|c| if c == '\t' { "\t".into() } else { " ".repeat(c.width().unwrap_or(0)) }).collect();
+        let underlined = source[offset.min(text_end)..end.min(text_end)].width().max(1);
 
         let number = line.to_string();
         let gutter = " ".repeat(number.len());
@@ -217,6 +218,11 @@ mod tests {
         assert_eq!(snippet("a + bcd", 4..7), "1 | a + bcd\n  |     ^^^");
         // characters, not bytes
         assert_eq!(snippet("é + üü", 5..9), "1 | é + üü\n  |     ^^");
+        // display width, not characters: `界` takes two cells
+        let location = Location::new("界 ${missing}", 6..13);
+        assert_eq!((location.offset, location.column), (6, 5));
+        assert_eq!(location.snippet, "1 | 界 ${missing}\n  |      ^^^^^^^");
+        assert_eq!(snippet("a + 界界", 4..10), "1 | a + 界界\n  |     ^^^^");
     }
 
     #[test]
@@ -244,16 +250,17 @@ mod tests {
     }
 
     #[test]
-    fn host_errors_keep_their_kind_and_payload_when_located() {
+    fn locating_keeps_the_kind_and_payload_and_replaces_any_location() {
         let err: Error = ErrorKind::Custom("need 2 args".into()).into();
         assert_eq!(err.location(), None);
         assert_eq!(err.to_string(), "need 2 args");
         let err = err.located("f(1)", 0..4);
         assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
         assert_eq!(err.location().unwrap().span(), 0..4);
-        // and a second location does not replace the first
-        let err = err.located("other", 1..2);
-        assert_eq!(err.location().unwrap().span(), 0..4);
         assert_eq!(err.to_string(), "need 2 args at line 1, column 1\n1 | f(1)\n  | ^^^^");
+        // a later location, from an outer source, replaces it
+        let err = err.located("g()", 0..3);
+        assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
+        assert_eq!(err.location().unwrap().snippet, "1 | g()\n  | ^^^");
     }
 }

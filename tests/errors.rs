@@ -107,3 +107,21 @@ fn error_from_a_render_callback() {
     // the whole interpolation
     assert_eq!(location(&err), (16, 2, 8, "2 |   ys = ${[1, 2]}\n  |        ^^^^^^^^^"));
 }
+
+/// A host function that propagates an error from evaluating some other
+/// source: the error is relocated to the call, so its span slices this
+/// template, and its kind is kept.
+#[test]
+fn error_located_elsewhere_is_relocated_to_the_call() {
+    struct Nested;
+    impl VariableResolver for Nested {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            (name == "f").then(|| function::new(Rc::new(|_: &[Value], _: &Context| evaluate_with("1000000000 + missing", &NoVars, &STANDARD))))
+        }
+    }
+    let template = Template::parse("${f()}").unwrap();
+    let err = template.evaluate(&Nested).unwrap_err();
+    // before relocating, the span was 13..20, past the end of this template
+    assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "missing"), "{:?}", err);
+    assert_eq!(&template.source()[err.location().unwrap().span()], "f()");
+}

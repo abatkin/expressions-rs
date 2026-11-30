@@ -7,6 +7,7 @@ use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 use crate::types::{dict, list};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Parse `input` and evaluate it.
 ///
@@ -64,9 +65,10 @@ fn compare_numbers(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// A step of [`Evaluator::evaluate`].
+/// A step of [`Evaluator::evaluate`]. Spans are operator tokens in the
+/// expression, where a failing operator is reported.
 #[derive(Clone, Copy)]
-enum EvalStep {
+enum EvalStep<'e> {
     /// Evaluate the node, leaving its value on top of the value stack.
     Eval(NodeId),
     /// Apply the node's operation to its operands, on top of the value stack.
@@ -82,21 +84,14 @@ enum EvalStep {
     /// The innermost dictionary being built is complete: move it onto the value
     /// stack.
     FinishDict,
-    /// Apply the binary node's operator at this index to the two values on top
-    /// of the value stack.
-    ApplyBinary(NodeId, usize),
+    /// Apply the operator to the two values on top of the value stack.
+    ApplyBinary(BinaryOp, &'e Range<usize>),
     /// Replace the value on top of the value stack with its truth value: the
-    /// right side of the binary node's `&&` or `||` at this index.
-    ToBool(NodeId, usize),
-}
-
-/// The operator at `i` in the binary node `id`, with its token's span and its
-/// right operand.
-fn operator(expr: &Expression, id: NodeId, i: usize) -> Option<&(BinaryOp, std::ops::Range<usize>, NodeId)> {
-    let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
-        unreachable!("names a binary node");
-    };
-    rest.get(i)
+    /// right side of an `&&` or `||`.
+    ToBool(&'e Range<usize>),
+    /// Replace the two values on top of the value stack with the one beneath
+    /// raised to the power of the one on top.
+    ApplyPower(&'e Range<usize>),
 }
 
 /// The value on top of the evaluator's value stack, removed.
@@ -182,29 +177,34 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     NodeKind::Unary { operand, .. } => steps.extend([EvalStep::Apply(id), EvalStep::Eval(*operand)]),
                     NodeKind::Binary { first, .. } => steps.extend([EvalStep::Binary(id, 0), EvalStep::Eval(*first)]),
                     NodeKind::Power { first, rest } => {
-                        steps.push(EvalStep::Apply(id));
+                        // operands left to right, then combined right to left,
+                        // each pair at the `^` between them
+                        steps.extend(rest.iter().map(|(op_span, _)| EvalStep::ApplyPower(op_span)));
                         steps.extend(rest.iter().rev().map(|&(_, operand)| EvalStep::Eval(operand)));
                         steps.push(EvalStep::Eval(*first));
                     }
                 },
                 EvalStep::Apply(id) => {
-                    // `^` locates its own errors, at the operator that failed;
-                    // anything else is located at the whole operation
-                    let value = self.apply(expr, id, &mut values).map_err(expr.locate(&expr.node(id).span))?;
+                    let node = expr.node(id);
+                    let value = self.apply(&node.kind, &mut values).map_err(expr.locate(&node.span))?;
                     values.push(value);
                 }
                 EvalStep::InsertEntry(key_id) => {
                     let value = pop(&mut values);
                     let Value::Primitive(Primitive::Str(key)) = pop(&mut values) else {
-                        return Err(Error::from(ErrorKind::TypeMismatch("dict key must be a string".into())).located(expr.source(), expr.node(key_id).span.clone()));
+                        let error = Error::from(ErrorKind::TypeMismatch("dict key must be a string".into()));
+                        return Err(error.located(expr.source(), expr.node(key_id).span.clone()));
                     };
                     // duplicates allowed: last wins
                     dicts.last_mut().expect("a dictionary being built").insert(key, value);
                 }
                 EvalStep::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
                 EvalStep::Binary(id, i) => {
+                    let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
+                        unreachable!("EvalStep::Binary names a binary node");
+                    };
                     // past the last operator, the value on top is the result
-                    let Some((op, op_span, right)) = operator(expr, id, i) else { continue };
+                    let Some((op, op_span, right)) = rest.get(i) else { continue };
                     match op {
                         BinaryOp::Or | BinaryOp::And => {
                             let left = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
@@ -213,22 +213,25 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                             if left == (*op == BinaryOp::Or) {
                                 values.push(Value::from(left));
                             } else {
-                                steps.extend([EvalStep::ToBool(id, i), EvalStep::Eval(*right)]);
+                                steps.extend([EvalStep::ToBool(op_span), EvalStep::Eval(*right)]);
                             }
                         }
-                        _ => steps.extend([EvalStep::Binary(id, i + 1), EvalStep::ApplyBinary(id, i), EvalStep::Eval(*right)]),
+                        _ => steps.extend([EvalStep::Binary(id, i + 1), EvalStep::ApplyBinary(*op, op_span), EvalStep::Eval(*right)]),
                     }
                 }
-                EvalStep::ApplyBinary(id, i) => {
-                    let (op, op_span, _) = operator(expr, id, i).expect("an operator at the index");
+                EvalStep::ApplyBinary(op, op_span) => {
                     let right = pop(&mut values);
                     let left = pop(&mut values);
-                    values.push(self.apply_binary(*op, left, right).map_err(expr.locate(op_span))?);
+                    values.push(self.apply_binary(op, left, right).map_err(expr.locate(op_span))?);
                 }
-                EvalStep::ToBool(id, i) => {
-                    let (_, op_span, _) = operator(expr, id, i).expect("an operator at the index");
+                EvalStep::ToBool(op_span) => {
                     let value = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
                     values.push(Value::from(value));
+                }
+                EvalStep::ApplyPower(op_span) => {
+                    let exponent = pop(&mut values);
+                    let base = pop(&mut values);
+                    values.push(self.power(base, exponent).map_err(expr.locate(op_span))?);
                 }
             }
         }
@@ -237,10 +240,10 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
         Ok(pop(&mut values))
     }
 
-    /// Applies the operation of node `id` to its operands, which are on top of
+    /// Applies the operation `kind` to its operands, which are on top of
     /// `values`, the last one topmost. Removes them.
-    fn apply(&self, expr: &Expression, id: NodeId, values: &mut Vec<Value>) -> Result<Value> {
-        match &expr.node(id).kind {
+    fn apply(&self, kind: &NodeKind, values: &mut Vec<Value>) -> Result<Value> {
+        match kind {
             NodeKind::List(items) => Ok(list::new(take(values, items.len()))),
             NodeKind::Member { field, .. } => pop(values).get_member(field),
             NodeKind::Index { .. } => {
@@ -278,17 +281,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     },
                 }
             }
-            NodeKind::Power { rest, .. } => {
-                // evaluated left to right, combined right to left: the exponent
-                // is on top, and each base beneath it, each pair with the `^`
-                // between them
-                let mut value = pop(values);
-                for (op_span, _) in rest.iter().rev() {
-                    value = self.power(pop(values), value).map_err(expr.locate(op_span))?;
-                }
-                Ok(value)
-            }
-            NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Dict(_) | NodeKind::Binary { .. } => {
+            NodeKind::Literal(_) | NodeKind::Var(_) | NodeKind::Group(_) | NodeKind::Dict(_) | NodeKind::Binary { .. } | NodeKind::Power { .. } => {
                 unreachable!("evaluated without EvalStep::Apply")
             }
         }

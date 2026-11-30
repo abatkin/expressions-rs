@@ -165,8 +165,7 @@ impl Template {
     ///
     /// `render` is called once per expression, left to right, after it evaluates
     /// successfully. An `Err` from it is returned with its kind unchanged,
-    /// located at the whole `${...}` whose value it rejected (unless it already
-    /// has a location).
+    /// located at the whole `${...}` whose value it rejected.
     ///
     /// ```
     /// use simple_expressions::evaluator::VariableResolver;
@@ -478,13 +477,15 @@ mod tests {
         assert_eq!(err.location().unwrap().snippet, "2 | two ${{'a': 1}}\n  |     ^^^^^^^^^^^");
     }
 
-    /// A render error that already has a location keeps it.
+    /// A render error located in some other source is relocated into this
+    /// template, keeping its kind.
     #[test]
-    fn located_render_errors_keep_their_location() {
-        let elsewhere = Template::parse("${nope}").unwrap().evaluate(&Vars).unwrap_err();
+    fn located_render_errors_are_relocated() {
+        let elsewhere = Template::parse("0123456789 ${nope}").unwrap().evaluate(&Vars).unwrap_err();
         let t = Template::parse("a ${x}").unwrap();
         let err = t.evaluate_rendered(&Vars, &STANDARD, |_| Err(elsewhere.clone())).unwrap_err();
-        assert_eq!(err, elsewhere);
+        assert_eq!(err.kind(), elsewhere.kind());
+        assert_eq!(err.location().unwrap().span(), 2..6);
     }
 
     #[test]

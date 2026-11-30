@@ -16,6 +16,7 @@ categories = ["template-engine", "compilers", "parser-implementations"]
 thiserror = "2"
 pest = "2.9.5"
 pest_derive = { version = "2.9.5", features = ["grammar-extras"] }
+unicode-width = "0.2"
 
 [features]
 # Probe the native stack while parsing on targets where pest does not do so by
