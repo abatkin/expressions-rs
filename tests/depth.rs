@@ -163,9 +163,8 @@ fn a_raised_limit_works_end_to_end_on_a_small_stack() {
     at_the_limit(RAISED);
 }
 
-/// Where the limit is first exceeded: for brackets and unary operators, at the
-/// innermost operand; for postfix operations and operators, at the operation
-/// that goes past it.
+/// Where the limit is first exceeded: for brackets, at the innermost operand;
+/// for unary, postfix and binary operators, at the operator that goes past it.
 #[test]
 fn the_error_points_at_the_first_level_past_the_limit() {
     let src = format!("{}1{}", "(".repeat(DEFAULT_MAX_DEPTH), ")".repeat(DEFAULT_MAX_DEPTH));

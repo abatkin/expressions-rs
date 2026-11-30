@@ -407,18 +407,11 @@ enum Frame {
         key: Option<NodeId>,
         depth: usize,
     },
-    /// A call's arguments. `outer` is the operand's primary's; `at` where the
-    /// `(` is; `depth` the larger of the callee's and the arguments' so far.
-    Call {
-        callee: NodeId,
-        start: usize,
-        outer: usize,
-        at: usize,
-        depth: usize,
-        args: Vec<NodeId>,
-    },
-    /// An index expression, the fields as for [`Frame::Call`].
-    Index { object: NodeId, start: usize, outer: usize, at: usize, depth: usize },
+    /// A call's arguments. `inner` is how many levels enclose each argument;
+    /// `depth` is the larger of the callee's and the arguments' so far.
+    Call { callee: NodeId, start: usize, inner: usize, depth: usize, args: Vec<NodeId> },
+    /// An index expression; `depth` is the indexed object's.
+    Index { object: NodeId, start: usize, depth: usize },
 }
 
 /// What the parser does next.
@@ -538,6 +531,9 @@ impl Parser<'_> {
                 Tok::Minus => UnaryOp::Neg,
                 _ => break,
             };
+            // Refuse at the operator that leaves no room for a primary beneath it,
+            // before reading any further.
+            self.check(outer + unary.len() + 2, token.start)?;
             unary.push((op, token.start));
             token = self.lexer.next()?;
         }
@@ -608,20 +604,13 @@ impl Parser<'_> {
             Frame::List { start, inner, mut items, depth } => {
                 items.push(value.0);
                 let depth = depth.max(value.1);
-                let token = self.lexer.next()?;
-                let close = match token.tok {
-                    // a trailing comma is allowed
-                    Tok::Comma => match self.eat(Tok::RBracket)? {
-                        Some(close) => close,
-                        None => {
-                            self.frames.push(Frame::List { start, inner, items, depth });
-                            return Ok(Step::Expr(inner));
-                        }
-                    },
-                    Tok::RBracket => token,
-                    _ => return Err(self.expected("an operator, ',' or ']'", token)),
-                };
-                Ok(Step::Value((self.push(NodeKind::List(items.into()), start..close.end), depth + 1)))
+                match self.separator(Tok::RBracket, true, "an operator, ',' or ']'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::List(items.into()), start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::List { start, inner, items, depth });
+                        Ok(Step::Expr(inner))
+                    }
+                }
             }
             Frame::Dict { start, inner, mut items, key, depth } => {
                 let depth = depth.max(value.1);
@@ -637,45 +626,46 @@ impl Parser<'_> {
                     return Ok(Step::Expr(inner));
                 };
                 items.push((key, value.0));
-                let token = self.lexer.next()?;
-                let close = match token.tok {
-                    // a trailing comma is allowed
-                    Tok::Comma => match self.eat(Tok::RBrace)? {
-                        Some(close) => close,
-                        None => {
-                            self.frames.push(Frame::Dict { start, inner, items, key: None, depth });
-                            return Ok(Step::Expr(inner));
-                        }
-                    },
-                    Tok::RBrace => token,
-                    _ => return Err(self.expected("an operator, ',' or '}'", token)),
-                };
-                Ok(Step::Value((self.push(NodeKind::Dict(items.into()), start..close.end), depth + 1)))
-            }
-            Frame::Call { callee, start, outer, at, depth, mut args } => {
-                args.push(value.0);
-                let depth = depth.max(value.1);
-                let token = self.lexer.next()?;
-                match token.tok {
-                    Tok::Comma => {
-                        self.frames.push(Frame::Call { callee, start, outer, at, depth, args });
-                        Ok(Step::Expr(outer + 1))
+                match self.separator(Tok::RBrace, true, "an operator, ',' or '}'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::Dict(items.into()), start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::Dict { start, inner, items, key: None, depth });
+                        Ok(Step::Expr(inner))
                     }
-                    Tok::RParen => {
-                        let call = self.push(NodeKind::Call { callee, args: args.into() }, start..token.end);
-                        self.check(outer + depth + 1, at)?;
-                        Ok(Step::Value((call, depth + 1)))
-                    }
-                    _ => Err(self.expected("an operator, ',' or ')'", token)),
                 }
             }
-            Frame::Index { object, start, outer, at, depth } => {
-                let close = self.expect(Tok::RBracket, "an operator or ']'")?;
-                let depth = depth.max(value.1) + 1;
-                let index = self.push(NodeKind::Index { object, index: value.0 }, start..close.end);
-                self.check(outer + depth, at)?;
-                Ok(Step::Value((index, depth)))
+            // The call and the index were checked against the limit at their
+            // opening bracket, and their contents one level beneath it, so the
+            // finished node is within it.
+            Frame::Call { callee, start, inner, depth, mut args } => {
+                args.push(value.0);
+                let depth = depth.max(value.1);
+                match self.separator(Tok::RParen, false, "an operator, ',' or ')'")? {
+                    Some(close) => Ok(Step::Value((self.push(NodeKind::Call { callee, args: args.into() }, start..close.end), depth + 1))),
+                    None => {
+                        self.frames.push(Frame::Call { callee, start, inner, depth, args });
+                        Ok(Step::Expr(inner))
+                    }
+                }
             }
+            Frame::Index { object, start, depth } => {
+                let close = self.expect(Tok::RBracket, "an operator or ']'")?;
+                let index = self.push(NodeKind::Index { object, index: value.0 }, start..close.end);
+                Ok(Step::Value((index, depth.max(value.1) + 1)))
+            }
+        }
+    }
+
+    /// After an item of a bracketed sequence: the closing `close` if the
+    /// sequence ends there, or `None` if another item follows a comma.
+    /// `trailing` allows a comma just before `close`.
+    fn separator(&mut self, close: Tok, trailing: bool, what: &str) -> Result<Option<Token>> {
+        let token = self.lexer.next()?;
+        match token.tok {
+            Tok::Comma if trailing => self.eat(close),
+            Tok::Comma => Ok(None),
+            tok if tok == close => Ok(Some(token)),
+            _ => Err(self.expected(what, token)),
         }
     }
 
@@ -688,45 +678,10 @@ impl Parser<'_> {
         loop {
             let token = self.lexer.peek()?;
             match token.tok {
-                Tok::Dot => {
+                Tok::Dot | Tok::LParen | Tok::LBracket => {
+                    // Refuse at the operation, before reading its member or contents.
+                    self.check(primary_outer + depth + 1, token.start)?;
                     self.lexer.next()?;
-                    let name = self.lexer.next()?;
-                    // `true` and `false` are names here: nothing else could follow a `.`
-                    if !matches!(name.tok, Tok::Ident | Tok::True | Tok::False) {
-                        return Err(self.expected("a member name", name));
-                    }
-                    let field = self.lexer.text(name).into();
-                    node = self.push(NodeKind::Member { object: node, field }, start..name.end);
-                }
-                Tok::LParen => {
-                    self.lexer.next()?;
-                    match self.eat(Tok::RParen)? {
-                        Some(close) => node = self.push(NodeKind::Call { callee: node, args: Box::new([]) }, start..close.end),
-                        None => {
-                            self.frames.push(Frame::Operand { outer, unary, start });
-                            self.frames.push(Frame::Call {
-                                callee: node,
-                                start,
-                                outer: primary_outer,
-                                at: token.start,
-                                depth,
-                                args: Vec::new(),
-                            });
-                            return Ok(Step::Expr(primary_outer + 1));
-                        }
-                    }
-                }
-                Tok::LBracket => {
-                    self.lexer.next()?;
-                    self.frames.push(Frame::Operand { outer, unary, start });
-                    self.frames.push(Frame::Index {
-                        object: node,
-                        start,
-                        outer: primary_outer,
-                        at: token.start,
-                        depth,
-                    });
-                    return Ok(Step::Expr(primary_outer + 1));
                 }
                 // `x.5` lexes as `x` then `.5`: say what the `.` needed.
                 Tok::Float if self.lexer.text(token).starts_with('.') => {
@@ -739,8 +694,38 @@ impl Parser<'_> {
                 }
                 _ => break,
             }
+            match token.tok {
+                Tok::Dot => {
+                    let name = self.lexer.next()?;
+                    // `true` and `false` are names here: nothing else could follow a `.`
+                    if !matches!(name.tok, Tok::Ident | Tok::True | Tok::False) {
+                        return Err(self.expected("a member name", name));
+                    }
+                    let field = self.lexer.text(name).into();
+                    node = self.push(NodeKind::Member { object: node, field }, start..name.end);
+                }
+                Tok::LParen => match self.eat(Tok::RParen)? {
+                    Some(close) => node = self.push(NodeKind::Call { callee: node, args: Box::new([]) }, start..close.end),
+                    None => {
+                        self.frames.push(Frame::Operand { outer, unary, start });
+                        let inner = primary_outer + 1;
+                        self.frames.push(Frame::Call {
+                            callee: node,
+                            start,
+                            inner,
+                            depth,
+                            args: Vec::new(),
+                        });
+                        return Ok(Step::Expr(inner));
+                    }
+                },
+                _ => {
+                    self.frames.push(Frame::Operand { outer, unary, start });
+                    self.frames.push(Frame::Index { object: node, start, depth });
+                    return Ok(Step::Expr(primary_outer + 1));
+                }
+            }
             depth += 1;
-            self.check(primary_outer + depth, token.start)?;
         }
 
         // Each unary node ends where the operand does, not after any trailing
@@ -1127,8 +1112,8 @@ mod tests {
     }
 
     /// The error points into the part of the expression that goes past the limit:
-    /// the operator or postfix operation for a chain of them, otherwise the deepest
-    /// part.
+    /// the binary, unary or postfix operator for a chain of them, otherwise the
+    /// deepest part.
     #[test]
     fn too_deep_points_into_the_part_past_the_limit() {
         let shallow = ParseOptions::default().with_max_depth(3);
@@ -1144,10 +1129,28 @@ mod tests {
         // ....................012345678
         assert_eq!(failure("[[1]] ^ 2").0, 6);
         assert_eq!(failure("[[[1]]]").0, 3);
-        assert_eq!(failure("---1").0, 3);
+        // the operator that leaves no room for an operand beneath it
+        assert_eq!(failure("---1").0, 2);
         // ....................0123456
         assert_eq!(failure("x.a.b.c").0, 5);
         assert_eq!(failure("f(1)(2)(3)").0, 7);
+        assert_eq!(failure("x[0][1][2]").0, 7);
+    }
+
+    /// Past the limit, the parser stops at the operator that goes past it,
+    /// without reading what follows: a later syntax error is not reported.
+    #[test]
+    fn too_deep_is_refused_before_reading_further() {
+        let limit = ParseOptions::default().with_max_depth(2);
+        // ......................0123
+        for (input, offset) in [("!!\n@", 1), ("--- 1", 1), ("x.y(\n@)", 3), ("x.y[\n@]", 3), ("x.y.\n@", 3)] {
+            let err = parse_expression_with(input, &limit).unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::Parse(m) if m.contains("nested too deeply")), "{:?}: {:?}", input, err);
+            assert_eq!(err.location().unwrap().offset, offset, "input: {:?}", input);
+        }
+        // and within the limit, the same input is a syntax error
+        let roomy = ParseOptions::default().with_max_depth(4);
+        assert!(matches!(parse_expression_with("!!\n@", &roomy).unwrap_err().kind(), ErrorKind::Parse(m) if m == "unexpected character '@'"));
     }
 
     /// `a <= b` must stay `a <= b`, not become `b >= a`: operands are evaluated
