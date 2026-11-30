@@ -11,7 +11,7 @@ mod lexer;
 
 use crate::types::error::{Error, Result};
 use crate::types::expression::{BinaryOp, Expression, Node, NodeId, NodeKind, UnaryOp};
-use lexer::{Lexer, POWER, Tok, Token, parse_error};
+use lexer::{Lexer, Tok, Token, parse_error};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -94,6 +94,31 @@ pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, optio
     let end = parser.run()?;
     debug_assert!(parser.frames.is_empty());
     Ok((Expression::from_nodes(source.clone(), parser.nodes), end - offset))
+}
+
+/// The precedence of `^`, the tightest-binding binary operator.
+const POWER: u8 = 7;
+
+/// `tok` as a binary operator: the operation (`None` for `^`) and its precedence,
+/// higher binding tighter.
+fn binary_operator(tok: Tok) -> Option<(Option<BinaryOp>, u8)> {
+    Some(match tok {
+        Tok::OrOr => (Some(BinaryOp::Or), 1),
+        Tok::AndAnd => (Some(BinaryOp::And), 2),
+        Tok::EqEq => (Some(BinaryOp::Eq), 3),
+        Tok::NotEq => (Some(BinaryOp::Ne), 3),
+        Tok::Lt => (Some(BinaryOp::Lt), 4),
+        Tok::Le => (Some(BinaryOp::Le), 4),
+        Tok::Gt => (Some(BinaryOp::Gt), 4),
+        Tok::Ge => (Some(BinaryOp::Ge), 4),
+        Tok::Plus => (Some(BinaryOp::Add), 5),
+        Tok::Minus => (Some(BinaryOp::Sub), 5),
+        Tok::Star => (Some(BinaryOp::Mul), 6),
+        Tok::Slash => (Some(BinaryOp::Div), 6),
+        Tok::Percent => (Some(BinaryOp::Mod), 6),
+        Tok::Caret => (None, POWER),
+        _ => return None,
+    })
 }
 
 /// A node and its depth, counted as [`ParseOptions::max_depth`] counts it.
@@ -470,7 +495,7 @@ impl Parser<'_> {
     /// tightly as the next operator.
     fn infix(&mut self, outer: usize, mut runs: Vec<Run>, mut value: Built) -> Result<Step> {
         let token = self.lexer.peek()?;
-        let next = token.tok.infix();
+        let next = binary_operator(token.tok);
         while let Some(run) = runs.last_mut() {
             if let Some((_, level)) = next
                 && level > run.level

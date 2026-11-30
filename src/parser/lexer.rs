@@ -3,7 +3,6 @@
 use std::ops::Range;
 
 use crate::types::error::{Error, ErrorKind, Result};
-use crate::types::expression::BinaryOp;
 use crate::types::primitive::Primitive;
 
 /// A parse error at bytes `span` of `source`.
@@ -58,32 +57,7 @@ impl Tok {
     pub(super) fn starts_primary(self) -> bool {
         matches!(self, Tok::Int | Tok::Float | Tok::Str | Tok::Ident | Tok::True | Tok::False | Tok::LParen | Tok::LBracket | Tok::LBrace)
     }
-
-    /// As a binary operator: the operation (`None` for `^`) and its precedence,
-    /// higher binding tighter.
-    pub(super) fn infix(self) -> Option<(Option<BinaryOp>, u8)> {
-        Some(match self {
-            Tok::OrOr => (Some(BinaryOp::Or), 1),
-            Tok::AndAnd => (Some(BinaryOp::And), 2),
-            Tok::EqEq => (Some(BinaryOp::Eq), 3),
-            Tok::NotEq => (Some(BinaryOp::Ne), 3),
-            Tok::Lt => (Some(BinaryOp::Lt), 4),
-            Tok::Le => (Some(BinaryOp::Le), 4),
-            Tok::Gt => (Some(BinaryOp::Gt), 4),
-            Tok::Ge => (Some(BinaryOp::Ge), 4),
-            Tok::Plus => (Some(BinaryOp::Add), 5),
-            Tok::Minus => (Some(BinaryOp::Sub), 5),
-            Tok::Star => (Some(BinaryOp::Mul), 6),
-            Tok::Slash => (Some(BinaryOp::Div), 6),
-            Tok::Percent => (Some(BinaryOp::Mod), 6),
-            Tok::Caret => (None, POWER),
-            _ => return None,
-        })
-    }
 }
-
-/// The precedence of `^`, the tightest-binding binary operator.
-pub(super) const POWER: u8 = 7;
 
 /// A token and where it is.
 #[derive(Clone, Copy, Debug)]
