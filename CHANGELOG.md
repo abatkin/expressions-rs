@@ -19,6 +19,10 @@
   - `evaluate` and `evaluate_with` no longer wrap evaluation failures in `EvaluationFailed`, so the original kind can be matched.
   - `Error::EvaluationFailed(String)` is now `ErrorKind::Custom(String)`, for host code to report a failure in its own words. It displays as the message alone.
 
+### Documentation
+
+- The README is now a short overview with examples, which run as doctests. The language reference moved to the crate documentation.
+
 ### Added
 
 - `Expression::evaluate` and `Expression::evaluate_with`, and `source`, `span` and `as_str` for the text an expression was parsed from.

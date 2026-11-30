@@ -94,6 +94,13 @@ pub struct ParseOptions {
     /// overflowing the stack. (Evaluating and dropping a parsed [`Expression`]
     /// do not recurse.) The default fits a 2 MiB thread in a debug build. Raise
     /// it only on threads with the stack to match.
+    ///
+    /// pest matches brackets before this limit is checked, so for brackets
+    /// nested far past it the error comes from pest's own stack guard ("stack
+    /// limit reached"). That guard is automatic only on the x86_64 and aarch64
+    /// `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets.
+    /// Elsewhere, enable this crate's `stack-guard` feature or bound the
+    /// input's length.
     pub max_depth: usize,
 }
 
