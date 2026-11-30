@@ -2,6 +2,34 @@
 
 A small expression language with variables, function calls, simple types and common operators.
 
+## Getting started
+
+Implement `VariableResolver` to supply variables, then evaluate an expression or a template. Parse once with `Expression::parse` or `Template::parse` to report syntax errors up front and evaluate many times:
+
+```rust
+use simple_expressions::evaluator::VariableResolver;
+use simple_expressions::template::Template;
+use simple_expressions::types::expression::Expression;
+use simple_expressions::types::value::Value;
+
+struct Vars;
+impl VariableResolver for Vars {
+    fn resolve(&self, name: &str) -> Option<Value> {
+        (name == "price").then(|| Value::from(40i64))
+    }
+}
+
+let total = Expression::parse("price + 2").unwrap();
+assert_eq!(total.evaluate(&Vars).unwrap(), Value::from(42i64));
+
+let line = Template::parse("Total: ${price + 2}").unwrap();
+assert_eq!(line.evaluate(&Vars).unwrap(), "Total: 42");
+```
+
+For one-off use, `evaluator::evaluate` and `evaluator::evaluate_interpolations` parse and evaluate in one call. Evaluating or dropping a parsed expression does not recurse, however deeply it nests. The API documentation covers the rest: coercion policies, custom objects and functions, rendering, and parse limits.
+
+## Language
+
 - Literals
   - Integers: a sequence of digits, which must fit in a 64-bit signed integer. A literal never includes a sign: `-5` is unary minus applied to `5`. One consequence is that the most negative integer, -9223372036854775808, cannot be written as a literal, because 9223372036854775808 is out of range.
   - Floats: digits with a decimal point and digits on both sides (`1.5`), a leading point (`.5`), or an exponent (`1e10`, `1.5e-3`, `2E+4`). `1.` is not a float. As with integers, a leading '-' is unary minus.
@@ -45,6 +73,7 @@ A small expression language with variables, function calls, simple types and com
     - Arithmetic on two integers stays an integer, except for '/' and '^', which always produce a float (5 / 2 is 2.5).
     - Integers are 64-bit and signed; a result that does not fit is an error rather than a wrapped or truncated value. Floats follow IEEE 754 and saturate to infinity instead.
     - '==' and '!=' do not coerce: an integer never equals a float, and a string never equals a number.
+- Evaluation order: operands left to right, then the operation. Only `&&` and `||` skip their right side.
 - Truthiness (used by !, &&, ||)
   - These are the rules of the default coercion policy; see "Custom coercions" below to change them.
   - Numbers: 0/0.0 is false; any other number is true.
@@ -67,7 +96,7 @@ A small expression language with variables, function calls, simple types and com
 - Nesting limit (library API)
   - An expression may nest at most 64 levels deep by default. A literal or variable is one level. A run of binary operators at the same precedence adds one level to its deepest operand, regardless of length. For example, `a + b - c + d` has depth two, and `a + b * c` has depth three. Each unary operator, field access, index, call, list, dictionary, and pair of parentheses adds a level.
   - Deeper input is a parse error rather than a stack overflow that aborts the process. pest matches brackets before the limit is checked, though, so for brackets nested far past it the error comes from pest's own stack guard ("stack limit reached"). That guard is automatic only on the x86_64 and aarch64 `-unknown-linux-gnu`, `-apple-darwin` and `-pc-windows-msvc` targets. Elsewhere, including musl Linux and windows-gnu, enable this crate's `stack-guard` feature or bound the input's length.
-  - Change the limit with `ParseOptions::default().with_max_depth(n)`, passed to `parse_expression_with(...)` (then evaluate with `Evaluator`) or `Template::parse_with(...)`; in a template it applies to each `${ ... }` separately. Raise it only on threads with the stack to match: the default fits a 2 MiB thread even in a debug build.
+  - Change the limit with `ParseOptions::default().with_max_depth(n)`, passed to `Expression::parse_with(...)` or `Template::parse_with(...)`; in a template it applies to each `${ ... }` separately. Raise it only on threads with the stack to match: the default fits a 2 MiB thread even in a debug build.
 
 Built-in members and functions
 

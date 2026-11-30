@@ -1,12 +1,13 @@
 //! Strings with `${...}` expressions in them, parsed once and evaluated later.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::evaluator::{Evaluator, VariableResolver};
 use crate::parser;
 use crate::types::coerce::{Coercions, STANDARD};
 use crate::types::error::{Error, Result};
-use crate::types::expression::Expr;
+use crate::types::expression::Expression;
 use crate::types::value::Value;
 
 /// A string with zero or more `${...}` expressions, parsed but not evaluated.
@@ -33,10 +34,18 @@ use crate::types::value::Value;
 /// assert!(Template::parse("Hello ${name").is_err());
 /// assert_eq!(Template::parse("$${not an expression}").unwrap().as_literal(), Some("${not an expression}"));
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Template {
-    source: String,
+    /// Shared with every expression in `segments`.
+    source: Arc<str>,
     segments: Vec<Segment>,
+}
+
+/// Templates are equal when their sources are: the source decides the segments.
+impl PartialEq for Template {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
 }
 
 /// One piece of a [`Template`].
@@ -46,7 +55,9 @@ pub enum Segment {
     Literal(String),
     /// A `${...}` expression.
     Expression {
-        expr: Expr,
+        /// Shares the template's source: its [`Expression::source`] is the
+        /// whole template, and its spans are positions in it.
+        expr: Expression,
         /// Byte range of the whole `${...}` in [`Template::source`].
         span: Range<usize>,
     },
@@ -65,6 +76,7 @@ impl Template {
     /// As [`Template::parse`], with the given limits, which apply to each
     /// `${...}` separately.
     pub fn parse_with(input: &str, options: &parser::ParseOptions) -> Result<Template> {
+        let source: Arc<str> = Arc::from(input);
         let mut segments = Vec::new();
         let mut literal = String::new();
         let mut pos = 0;
@@ -91,7 +103,7 @@ impl Template {
             // they would be relative to the slice, earlier and possibly on the
             // wrong line.
             let start = dollar + 2;
-            let (expr, consumed) = parser::parse_internal(parser::Origin::fragment(input, start), parser::Rule::delimited_expr, options)?;
+            let (expr, consumed) = parser::parse_internal(&source, start, parser::Rule::delimited_expr, options)?;
             let end = start + consumed;
             segments.push(Segment::Expression { expr, span: dollar..end });
             pos = end;
@@ -102,7 +114,7 @@ impl Template {
             segments.push(Segment::Literal(literal));
         }
 
-        Ok(Template { source: input.to_string(), segments })
+        Ok(Template { source, segments })
     }
 
     /// The text as written, before escapes are applied.
@@ -131,6 +143,9 @@ impl Template {
 
     /// Evaluate every expression, rendered with `Display`, and join the results to
     /// the literal text.
+    ///
+    /// The template is unchanged by this, so it can be evaluated again, with the
+    /// same or different variables.
     pub fn evaluate<T: VariableResolver>(&self, resolver: &T) -> Result<String> {
         self.evaluate_with(resolver, &STANDARD)
     }
@@ -245,15 +260,15 @@ mod tests {
     fn segments_and_source() {
         let t = Template::parse("a${x}b${name}").unwrap();
         assert_eq!(t.source(), "a${x}b${name}");
-        assert_eq!(
-            t.segments(),
-            &[
-                Segment::Literal("a".into()),
-                Segment::Expression { expr: Expr::Var("x".into()), span: 1..5 },
-                Segment::Literal("b".into()),
-                Segment::Expression { expr: Expr::Var("name".into()), span: 6..13 },
-            ]
-        );
+        let shape: Vec<_> = t
+            .segments()
+            .iter()
+            .map(|s| match s {
+                Segment::Literal(text) => (text.as_str(), None),
+                Segment::Expression { expr, span } => (expr.as_str(), Some(span.clone())),
+            })
+            .collect();
+        assert_eq!(shape, [("a", None), ("x", Some(1..5)), ("b", None), ("name", Some(6..13))]);
         assert_eq!(&t.source()[1..5], "${x}");
         assert_eq!(&t.source()[6..13], "${name}");
         assert_eq!(t.evaluate(&Vars).unwrap(), "a10bworld");
@@ -396,6 +411,47 @@ mod tests {
         assert_eq!(t.evaluate(&Vars).unwrap(), "11");
         assert_eq!(copy, t);
         assert_eq!(copy.evaluate(&Vars).unwrap(), "11");
+    }
+
+    /// Evaluating leaves nothing behind in the template: every rendering of it
+    /// is the same.
+    #[test]
+    fn rendering_repeatedly_gives_the_same_text() {
+        let t = Template::parse("${x} ${name.toUpper()} ${[x, x * 2][1]} ${{'k': name}['k']} ${x > 5 && name != ''} ${-(x ^ 2)} $${x}").unwrap();
+        let first = t.evaluate(&Vars).unwrap();
+        assert_eq!(first, "10 WORLD 20 world true -100 ${x}");
+        for _ in 0..5 {
+            assert_eq!(t.evaluate(&Vars).unwrap(), first);
+            assert_eq!(t.evaluate_rendered(&Vars, &STANDARD, |v| Ok(v.to_string())).unwrap(), first);
+        }
+        // and a failure does not disturb the next rendering either
+        let partial = Template::parse("${x} ${missing}").unwrap();
+        for _ in 0..3 {
+            assert!(partial.evaluate(&Vars).is_err());
+        }
+        assert_eq!(t.evaluate(&Vars).unwrap(), first);
+    }
+
+    /// The expressions share the template's source, so their spans are
+    /// positions in the template.
+    #[test]
+    fn expressions_share_the_template_source() {
+        // ............................0123456789012345 (é is two bytes)
+        let t = Template::parse("ab ${ x + 1 } é${name}").unwrap();
+        let exprs: Vec<_> = t
+            .segments()
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Expression { expr, .. } => Some(expr),
+                Segment::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(exprs.len(), 2);
+        for expr in &exprs {
+            assert_eq!(expr.source(), t.source());
+        }
+        assert_eq!((exprs[0].span(), exprs[0].as_str()), (6..11, "x + 1"));
+        assert_eq!((exprs[1].span(), exprs[1].as_str()), (18..22, "name"));
     }
 
     /// Renders scalars with `Display`, rejects anything else.

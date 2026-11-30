@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Behavior changes
+
+- The public `Expr` tree is gone, along with `UnaryOp` and `BinaryOp`. Parsing produces an opaque `types::expression::Expression`: a flat array of nodes, each with a byte span, sharing the source text it was parsed from. It is `Send + Sync`, and cloning it is a reference-count increment. `parse_expression` and `parse_expression_with` return one; `Expression::parse` and `Expression::parse_with` do the same.
+- `Segment::Expression::expr` is an `Expression` whose `source()` is the whole template, so its spans are positions in the template. `Expression` equality compares what was parsed and the source text, so the same expression with different whitespace or comments is no longer equal. `Template` equality compares the source text alone, which decides the segments.
+- Evaluating and dropping an expression no longer recurse, so they need a small, fixed amount of native stack however deeply it nests. Parsing still recurses and is still bounded by the nesting limit.
+- Operands are evaluated left to right before their operation is applied; only `&&` and `||` skip their right side. This changes when some errors are reported, and which variables are looked up first:
+  - `a[i]` evaluates `i` even when `a` cannot be indexed. It used to fail before evaluating `i`.
+  - `f(x)` evaluates its arguments even when `f` is not callable. It used to fail before evaluating them.
+  - A dictionary literal evaluates a key's value before checking that the key is a string. It used to check the key first.
+
+### Added
+
+- `Expression::evaluate` and `Expression::evaluate_with`, and `source`, `span` and `as_str` for the text an expression was parsed from.
+
 ## 0.6.0 Nesting limit, parser fixes
 
 ### Behavior changes
