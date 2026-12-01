@@ -138,8 +138,10 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     /// is located at the operation rather than at an operand.
     ///
     /// Uses an explicit work stack rather than recursion, so the native stack
-    /// it needs does not grow with how deeply `expr` nests. Resolvers, objects
-    /// and functions it calls out to need whatever stack they use themselves.
+    /// it needs does not grow with how deeply `expr` nests, nor with how deeply
+    /// built-in lists and dictionaries nest in the values it compares or
+    /// displays. Resolvers, and host objects and functions it calls out to,
+    /// need whatever stack they use themselves.
     pub fn evaluate(&self, expr: &Expression) -> Result<Value> {
         // What remains to do, last first.
         let mut steps = vec![EvalStep::Eval(expr.root())];

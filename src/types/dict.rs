@@ -1,5 +1,7 @@
 use crate::types::coerce::Context;
+use crate::types::deep;
 use crate::types::error::{ErrorKind, Result};
+use crate::types::list::ListObject;
 use crate::types::object::Object;
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
@@ -18,6 +20,9 @@ pub fn new_string_dict(map: BTreeMap<String, String>) -> DictObject {
         map: map.into_iter().map(|(k, v)| (k, Value::Primitive(Primitive::Str(v)))).collect(),
     }
 }
+/// A dictionary. Dropping, comparing and displaying one need only a small,
+/// fixed amount of native stack, however deeply lists and dictionaries nest in
+/// it.
 pub struct DictObject {
     map: BTreeMap<String, Value>,
 }
@@ -25,6 +30,22 @@ pub struct DictObject {
 impl DictObject {
     pub fn new(map: BTreeMap<String, Value>) -> DictObject {
         DictObject { map }
+    }
+
+    pub(crate) fn entries(&self) -> &BTreeMap<String, Value> {
+        &self.map
+    }
+
+    /// A copy of this dictionary, for a closure to hold: dropping it then goes
+    /// through [`DictObject`]'s `Drop`, which does not recurse.
+    fn copy(&self) -> Rc<DictObject> {
+        Rc::new(DictObject::new(self.map.clone()))
+    }
+}
+
+impl Drop for DictObject {
+    fn drop(&mut self) {
+        deep::release(std::mem::take(&mut self.map).into_values());
     }
 }
 
@@ -40,21 +61,22 @@ impl Object for DictObject {
                 Ok(function::method0(move |_cx| Ok(list::new(keys.clone()))))
             }
             "values" => {
-                let vals: Vec<Value> = self.map.values().cloned().collect();
-                Ok(method0(move |_cx| Ok(list::new(vals.clone()))))
+                // held as a list, so dropping it does not recurse
+                let vals = Rc::new(ListObject::new(self.map.values().cloned().collect()));
+                Ok(method0(move |_cx| Ok(list::new(vals.items().to_vec()))))
             }
             "contains" => {
-                let base = self.map.clone();
+                let base = self.copy();
                 Ok(function::method1(move |arg: &Value, _cx: &Context| {
                     if let Value::Primitive(Primitive::Str(s)) = arg {
-                        Ok(Value::from(base.contains_key(s)))
+                        Ok(Value::from(base.map.contains_key(s)))
                     } else {
                         Err(ErrorKind::TypeMismatch("contains expects a string".into()).into())
                     }
                 }))
             }
             "get" => {
-                let base = self.map.clone();
+                let base = self.copy();
                 Ok(function::new(std::rc::Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
                         return Err(ErrorKind::Custom("expected 2 args".into()).into());
@@ -63,7 +85,7 @@ impl Object for DictObject {
                         Value::Primitive(Primitive::Str(s)) => s.clone(),
                         _ => return Err(ErrorKind::TypeMismatch("get expects string key".into()).into()),
                     };
-                    if let Some(v) = base.get(&key) { Ok(v.clone()) } else { Ok(args[1].clone()) }
+                    if let Some(v) = base.map.get(&key) { Ok(v.clone()) } else { Ok(args[1].clone()) }
                 })))
             }
             _ => Err(ErrorKind::UnknownMember {
@@ -79,7 +101,7 @@ impl Object for DictObject {
     }
 
     fn as_string(&self) -> Option<String> {
-        Some(format!("{{{}}}", self.map.iter().map(|(k, v)| format!("{}: {}", k, v)).collect::<Vec<_>>().join(", ")))
+        Some(deep::render_dict(self))
     }
 
     fn as_bool(&self) -> Option<bool> {
@@ -90,7 +112,7 @@ impl Object for DictObject {
         if let Value::Object(other_obj) = other
             && let Some(other_dict) = other_obj.as_any().downcast_ref::<DictObject>()
         {
-            self.map == other_dict.map
+            deep::dicts_equal(self, other_dict)
         } else {
             false
         }

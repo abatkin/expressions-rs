@@ -1,4 +1,5 @@
 pub mod coerce;
+mod deep;
 pub mod dict;
 pub mod error;
 pub mod expression;

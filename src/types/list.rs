@@ -1,4 +1,5 @@
 use crate::types::coerce::Context;
+use crate::types::deep;
 use crate::types::error::{ErrorKind, Result};
 use crate::types::function;
 use crate::types::object::Object;
@@ -11,6 +12,8 @@ pub fn new(items: Vec<Value>) -> Value {
     Value::Object(Rc::new(ListObject::new(items)))
 }
 
+/// A list. Dropping, comparing and displaying one need only a small, fixed
+/// amount of native stack, however deeply lists and dictionaries nest in it.
 pub struct ListObject {
     list: Vec<Value>,
 }
@@ -18,6 +21,22 @@ pub struct ListObject {
 impl ListObject {
     pub fn new(list: Vec<Value>) -> ListObject {
         ListObject { list }
+    }
+
+    pub(crate) fn items(&self) -> &[Value] {
+        &self.list
+    }
+
+    /// A copy of this list, for a closure to hold: dropping it then goes
+    /// through [`ListObject`]'s `Drop`, which does not recurse.
+    fn copy(&self) -> Rc<ListObject> {
+        Rc::new(ListObject::new(self.list.clone()))
+    }
+}
+
+impl Drop for ListObject {
+    fn drop(&mut self) {
+        deep::release(std::mem::take(&mut self.list));
     }
 }
 
@@ -30,11 +49,11 @@ impl Object for ListObject {
         match name {
             "length" => Ok(Value::from(self.list.len() as i64)),
             "contains" => {
-                let base = self.list.clone();
-                Ok(function::method1(move |arg: &Value, _cx: &Context| Ok(Value::from(base.iter().any(|v| v == arg)))))
+                let base = self.copy();
+                Ok(function::method1(move |arg: &Value, _cx: &Context| Ok(Value::from(base.list.iter().any(|v| v == arg)))))
             }
             "get" => {
-                let base = self.list.clone();
+                let base = self.copy();
                 Ok(function::new(Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
                         return Err(ErrorKind::Custom("expected 2 args".into()).into());
@@ -43,23 +62,23 @@ impl Object for ListObject {
                         Value::Primitive(Primitive::Int(i)) => *i,
                         _ => return Err(ErrorKind::TypeMismatch("get expects int index".into()).into()),
                     };
-                    let len = base.len() as i64;
+                    let len = base.list.len() as i64;
                     let eff = if idx < 0 { len + idx } else { idx };
                     if eff < 0 || eff >= len {
                         return Ok(args[1].clone());
                     }
-                    Ok(base[eff as usize].clone())
+                    Ok(base.list[eff as usize].clone())
                 })))
             }
             "join" => {
-                let base = self.list.clone();
+                let base = self.copy();
                 Ok(function::method1(move |arg: &Value, _cx: &Context| {
                     let joiner = if let Value::Primitive(Primitive::Str(s)) = arg {
                         s.clone()
                     } else {
                         return Err(ErrorKind::TypeMismatch("join expects a string joiner".into()).into());
                     };
-                    let parts: Vec<String> = base.iter().map(|v| v.as_str_lossy()).collect();
+                    let parts: Vec<String> = base.list.iter().map(|v| v.as_str_lossy()).collect();
                     Ok(Value::from(parts.join(&joiner)))
                 }))
             }
@@ -81,7 +100,7 @@ impl Object for ListObject {
     }
 
     fn as_string(&self) -> Option<String> {
-        Some(format!("[{}]", self.list.iter().map(|v| v.as_str_lossy()).collect::<Vec<_>>().join(", ")))
+        Some(deep::render_list(self))
     }
 
     fn as_bool(&self) -> Option<bool> {
@@ -92,7 +111,7 @@ impl Object for ListObject {
         if let Value::Object(other_obj) = other
             && let Some(other_list) = other_obj.as_any().downcast_ref::<ListObject>()
         {
-            self.list == *other_list.list
+            deep::lists_equal(self, other_list)
         } else {
             false
         }
