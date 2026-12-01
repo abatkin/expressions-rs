@@ -4,11 +4,12 @@
 use std::rc::Rc;
 
 use simple_expressions::evaluator::{VariableResolver, evaluate_with};
+use simple_expressions::parser::parse_expression;
 use simple_expressions::template::Template;
 use simple_expressions::types::coerce::{Context, STANDARD};
 use simple_expressions::types::error::{Error, ErrorKind, Result};
 use simple_expressions::types::value::Value;
-use simple_expressions::types::{dict, function};
+use simple_expressions::types::{dict, function, list};
 
 struct Vars;
 
@@ -109,10 +110,10 @@ fn error_from_a_render_callback() {
 }
 
 /// A host function that propagates an error from evaluating some other
-/// source: the error is relocated to the call, so its span slices this
-/// template, and its kind is kept.
+/// source: the error is located again at the call, so its span slices this
+/// template, and its kind is kept. The host's error is its cause.
 #[test]
-fn error_located_elsewhere_is_relocated_to_the_call() {
+fn error_located_elsewhere_is_located_at_the_call_with_it_as_the_cause() {
     struct Nested;
     impl VariableResolver for Nested {
         fn resolve(&self, name: &str) -> Option<Value> {
@@ -124,4 +125,129 @@ fn error_located_elsewhere_is_relocated_to_the_call() {
     // before relocating, the span was 13..20, past the end of this template
     assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "missing"), "{:?}", err);
     assert_eq!(&template.source()[err.location().unwrap().span()], "f()");
+    let cause = err.cause().expect("the host's error");
+    assert_eq!(cause.kind(), err.kind());
+    assert_eq!(cause.location().unwrap().span(), 13..20);
+    assert_eq!(cause.location().unwrap().snippet, "1 | 1000000000 + missing\n  |              ^^^^^^^");
+}
+
+/// Every error in `err`'s chain, outermost first, found the way error
+/// reporters find them: through `source()`.
+fn chain(err: &Error) -> Vec<&Error> {
+    let mut errors = vec![err];
+    let mut next = std::error::Error::source(err);
+    while let Some(source) = next {
+        let source = source.downcast_ref::<Error>().expect("only our errors in the chain");
+        errors.push(source);
+        next = std::error::Error::source(source);
+    }
+    errors
+}
+
+/// The chain as a reporter like `anyhow` prints it: each error's message.
+fn report(err: &Error) -> String {
+    chain(err).iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\ncaused by: ")
+}
+
+/// A host error with no location of its own is located at the call, with no
+/// cause, so a reporter shows it once.
+#[test]
+fn fresh_host_error_has_no_cause() {
+    let err = evaluate_with("1 + add(1)", &Vars, &STANDARD).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
+    assert_eq!(location(&err), (4, 1, 5, "1 | 1 + add(1)\n  |     ^^^^^^"));
+    assert!(std::error::Error::source(&err).is_none());
+    assert_eq!(err.cause(), None);
+    let report = report(&err);
+    assert_eq!(report.matches("need 2 args").count(), 1, "{}", report);
+    assert_eq!(report, "need 2 args at line 1, column 5\n1 | 1 + add(1)\n  |     ^^^^^^");
+}
+
+/// A render callback evaluates `load()`, and `load` returns the error from
+/// parsing a third source. Each of the three keeps its own location.
+#[test]
+fn render_callback_evaluating_a_host_function_that_fails_to_parse() {
+    struct Loader;
+    impl VariableResolver for Loader {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            (name == "load").then(|| function::new(Rc::new(|_: &[Value], _: &Context| parse_expression("[1,\n 2 + * 3]").map(|_| Value::from(0)))))
+        }
+    }
+    let template = Template::parse("first\nv = ${1 + 1}").unwrap();
+    let err = template.evaluate_rendered(&NoVars, &STANDARD, |_| evaluate_with("load()", &Loader, &STANDARD).map(|v| v.to_string())).unwrap_err();
+
+    let errors = chain(&err);
+    assert_eq!(errors.len(), 3, "{}", report(&err));
+    // the interpolation in the template
+    assert_eq!(location(errors[0]), (10, 2, 5, "2 | v = ${1 + 1}\n  |     ^^^^^^^^"));
+    // the call, in the callback's expression
+    assert_eq!(location(errors[1]), (0, 1, 1, "1 | load()\n  | ^^^^^^"));
+    // the parse failure, in the text `load` parsed
+    assert_eq!(location(errors[2]), (9, 2, 6, "2 |  2 + * 3]\n  |      ^"));
+    // every error keeps the parse error's kind and payload
+    let ErrorKind::Parse(message) = errors[2].kind() else { panic!("expected a parse error, got {:?}", errors[2]) };
+    for error in &errors {
+        assert_eq!(error.kind(), &ErrorKind::Parse(message.clone()));
+    }
+    assert_eq!(errors[2].cause(), None);
+}
+
+/// The example from the docs: an object's member is defined by an expression
+/// of its own, evaluated when the member is read.
+#[test]
+fn object_member_defined_by_a_failing_expression() {
+    use simple_expressions::types::object::Object;
+    use std::any::Any;
+
+    struct Config;
+    impl Object for Config {
+        fn get_member(&self, name: &str) -> Result<Value> {
+            match name {
+                "url" => evaluate_with("\"https://\" + host + \":\" + port", &Hosts, &STANDARD),
+                _ => Err(ErrorKind::UnknownMember {
+                    type_name: "config".into(),
+                    member: name.into(),
+                }
+                .into()),
+            }
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    struct Hosts;
+    impl VariableResolver for Hosts {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            match name {
+                "host" => Some(Value::from("example.com")),
+                "port" => Some(list::new(vec![Value::from(80)])),
+                _ => None,
+            }
+        }
+    }
+    struct Caller;
+    impl VariableResolver for Caller {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            match name {
+                "config" => Some(Value::Object(Rc::new(Config))),
+                "fetch" => Some(function::new(Rc::new(|args: &[Value], _: &Context| Ok(args[0].clone())))),
+                _ => None,
+            }
+        }
+    }
+
+    let err = evaluate_with("fetch(config.url)", &Caller, &STANDARD).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::TypeMismatch(m) if m == "'+' expects numbers or strings"), "{:?}", err);
+    assert_eq!(
+        report(&err),
+        "type mismatch: '+' expects numbers or strings at line 1, column 7\n\
+         1 | fetch(config.url)\n  \
+           |       ^^^^^^^^^^\n\
+         caused by: type mismatch: '+' expects numbers or strings at line 1, column 25\n\
+         1 | \"https://\" + host + \":\" + port\n  \
+           |                         ^"
+    );
 }

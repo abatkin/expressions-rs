@@ -12,11 +12,19 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// [`Location`] in the text the caller wrote: for an expression in a
 /// [`Template`](crate::template::Template), that is the whole template.
 ///
-/// Host code (resolvers, functions, objects and render callbacks) returns an
-/// error without a location, usually by converting an [`ErrorKind`] with `into()`.
-/// The evaluator then locates it at the call, lookup or interpolation that
-/// produced it, keeping the kind and its payload unchanged. Any location it
-/// already had, which would be in some other source, is replaced.
+/// Host code (functions, objects, [`Coercions`](crate::types::coerce::Coercions)
+/// and render callbacks) returns an error without a location, usually by
+/// converting an [`ErrorKind`] with `into()`. The evaluator then locates it at
+/// the member, index, call, operation or interpolation that produced it,
+/// keeping the kind and its payload unchanged.
+///
+/// An error from host code that already has a location came from parsing or
+/// evaluating some other source, such as an object member defined by another
+/// expression. The evaluator does not overwrite that location. It returns a
+/// new error with the same kind, located in the caller's text, whose
+/// [`cause`](Error::cause) (also its [`source`](std::error::Error::source)) is
+/// the host's error, unchanged. The cause is not part of the message, so error
+/// reporters that walk the `source()` chain show each error once.
 ///
 /// ```
 /// use simple_expressions::evaluator::{evaluate, VariableResolver};
@@ -41,11 +49,21 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 ///        |   ^^^^^^^"
 /// );
 /// ```
+///
+/// Two errors are equal when their kinds, locations and whole chains of causes
+/// are equal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     kind: ErrorKind,
-    // Boxed, so that a `Result` carrying one stays small.
-    location: Option<Box<Location>>,
+    // Boxed, so that a `Result` carrying one stays small. Only a located error
+    // can have a cause, so the cause shares the box.
+    located: Option<Box<Located>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Located {
+    location: Location,
+    cause: Option<Error>,
 }
 
 /// The kinds of [`Error`].
@@ -118,7 +136,7 @@ pub struct Location {
 impl Error {
     /// An error of `kind`, not yet located.
     pub fn new(kind: ErrorKind) -> Self {
-        Self { kind, location: None }
+        Self { kind, located: None }
     }
 
     pub fn kind(&self) -> &ErrorKind {
@@ -132,14 +150,56 @@ impl Error {
     /// Where the error happened. Always present on an error returned from
     /// parsing or evaluation.
     pub fn location(&self) -> Option<&Location> {
-        self.location.as_deref()
+        self.located.as_deref().map(|located| &located.location)
     }
 
-    /// This error, located at bytes `span` of `source` instead of wherever it
-    /// was before.
-    pub(crate) fn located(mut self, source: &str, span: Range<usize>) -> Self {
-        self.location = Some(Box::new(Location::new(source, span)));
-        self
+    /// The error from host code that this one was located from, when that
+    /// error already had a location of its own, in some other source. The same
+    /// as [`source`](std::error::Error::source), without the downcast.
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    /// use simple_expressions::evaluator::{evaluate, VariableResolver};
+    /// use simple_expressions::types::error::ErrorKind;
+    /// use simple_expressions::types::function;
+    /// use simple_expressions::types::value::Value;
+    ///
+    /// struct Vars;
+    /// impl VariableResolver for Vars {
+    ///     fn resolve(&self, name: &str) -> Option<Value> {
+    ///         // `load` evaluates an expression of its own, which fails
+    ///         (name == "load").then(|| function::new(Rc::new(|_: &[Value], _: &_| evaluate("1 + nope", &Vars))))
+    ///     }
+    /// }
+    ///
+    /// let err = evaluate("2 * load()", &Vars).unwrap_err();
+    /// // located at the call, in the text the caller wrote
+    /// assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "nope"));
+    /// assert_eq!(err.location().unwrap().span(), 4..10);
+    /// // the host's error, located in its own text
+    /// let cause = err.cause().unwrap();
+    /// assert_eq!(cause.location().unwrap().snippet, "1 | 1 + nope\n  |     ^^^^");
+    /// assert_eq!(cause.cause(), None);
+    /// ```
+    pub fn cause(&self) -> Option<&Error> {
+        self.located.as_deref().and_then(|located| located.cause.as_ref())
+    }
+
+    /// This error, located at bytes `span` of `source`. An error that already
+    /// has a location, in some other source, becomes the cause of a new error
+    /// of the same kind instead.
+    pub(crate) fn located(self, source: &str, span: Range<usize>) -> Self {
+        let location = Location::new(source, span);
+        match self.located {
+            None => Self {
+                kind: self.kind,
+                located: Some(Box::new(Located { location, cause: None })),
+            },
+            Some(_) => Self {
+                kind: self.kind.clone(),
+                located: Some(Box::new(Located { location, cause: Some(self) })),
+            },
+        }
     }
 }
 
@@ -150,17 +210,23 @@ impl From<ErrorKind> for Error {
 }
 
 /// The kind's message, then the location and its snippet on the lines after.
+/// The [`cause`](Error::cause), if any, is not shown.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.kind)?;
-        if let Some(location) = &self.location {
+        if let Some(location) = self.location() {
             write!(f, " at line {}, column {}\n{}", location.line, location.column, location.snippet)?;
         }
         Ok(())
     }
 }
 
-impl std::error::Error for Error {}
+/// The [`source`](std::error::Error::source) is the [`cause`](Error::cause).
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause().map(|cause| cause as _)
+    }
+}
 
 impl Location {
     /// The location of bytes `span` of `source`, which must lie on character
@@ -250,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn locating_keeps_the_kind_and_payload_and_replaces_any_location() {
+    fn locating_keeps_the_kind_and_payload() {
         let err: Error = ErrorKind::Custom("need 2 args".into()).into();
         assert_eq!(err.location(), None);
         assert_eq!(err.to_string(), "need 2 args");
@@ -258,9 +324,40 @@ mod tests {
         assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
         assert_eq!(err.location().unwrap().span(), 0..4);
         assert_eq!(err.to_string(), "need 2 args at line 1, column 1\n1 | f(1)\n  | ^^^^");
-        // a later location, from an outer source, replaces it
-        let err = err.located("g()", 0..3);
-        assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
-        assert_eq!(err.location().unwrap().snippet, "1 | g()\n  | ^^^");
+        assert_eq!(err.cause(), None);
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn locating_a_located_error_keeps_it_as_the_cause() {
+        let inner = Error::from(ErrorKind::Custom("need 2 args".into())).located("f(1)", 0..4);
+        let outer = inner.clone().located("x + g()", 4..7);
+        // the same kind, located in the outer source
+        assert_eq!(outer.kind(), inner.kind());
+        assert_eq!(outer.location().unwrap().snippet, "1 | x + g()\n  |     ^^^");
+        // the inner error, unchanged
+        assert_eq!(outer.cause(), Some(&inner));
+        let source = std::error::Error::source(&outer).unwrap();
+        assert_eq!(source.downcast_ref::<Error>(), Some(&inner));
+        // the message leaves out the cause
+        assert_eq!(outer.to_string(), "need 2 args at line 1, column 5\n1 | x + g()\n  |     ^^^");
+        // a third location wraps again, so each error keeps its own
+        let outermost = outer.clone().located("h()", 0..3);
+        assert_eq!(outermost.cause(), Some(&outer));
+        assert_eq!(outermost.cause().and_then(Error::cause), Some(&inner));
+    }
+
+    /// Equality compares the whole chain, not just the outermost error.
+    #[test]
+    fn equality_compares_causes() {
+        let from = |inner_span: Range<usize>| Error::from(ErrorKind::Custom("bad".into())).located("abcdef", inner_span).located("f()", 0..3);
+        assert_eq!(from(1..2), from(1..2));
+        let (a, b) = (from(1..2), from(3..4));
+        assert_eq!((a.kind(), a.location()), (b.kind(), b.location()));
+        assert_ne!(a, b);
+        // nor is a located error equal to the same error with a cause
+        let plain = Error::from(ErrorKind::Custom("bad".into())).located("f()", 0..3);
+        assert_eq!((a.kind(), a.location()), (plain.kind(), plain.location()));
+        assert_ne!(a, plain);
     }
 }
