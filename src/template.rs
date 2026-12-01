@@ -195,7 +195,9 @@ impl Template {
     ///
     /// `render` is called once per expression, left to right, after it evaluates
     /// successfully. An `Err` from it is returned with its kind unchanged,
-    /// located at the whole `${...}` whose value it rejected.
+    /// located at the whole `${...}` whose value it rejected. If it already had
+    /// a location, in some other source, it becomes the returned error's
+    /// [`cause`](crate::types::error::Error::cause).
     ///
     /// ```
     /// use simple_expressions::evaluator::VariableResolver;
@@ -562,15 +564,16 @@ mod tests {
         assert_eq!(err.location().unwrap().snippet, "2 | two ${{'a': 1}}\n  |     ^^^^^^^^^^^");
     }
 
-    /// A render error located in some other source is relocated into this
-    /// template, keeping its kind.
+    /// A render error located in some other source is located again in this
+    /// template, keeping its kind, with the render error as its cause.
     #[test]
-    fn located_render_errors_are_relocated() {
+    fn located_render_errors_become_the_cause() {
         let elsewhere = Template::parse("0123456789 ${nope}").unwrap().evaluate(&Vars).unwrap_err();
         let t = Template::parse("a ${x}").unwrap();
         let err = t.evaluate_rendered(&Vars, &STANDARD, |_| Err(elsewhere.clone())).unwrap_err();
         assert_eq!(err.kind(), elsewhere.kind());
         assert_eq!(err.location().unwrap().span(), 2..6);
+        assert_eq!(err.cause(), Some(&elsewhere));
     }
 
     #[test]

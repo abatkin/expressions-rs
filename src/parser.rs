@@ -584,6 +584,7 @@ mod tests {
     fn parse_failure(input: &str) -> (usize, usize, usize, String) {
         let err = parse_expression(input).unwrap_err();
         let location = err.location().unwrap_or_else(|| panic!("no location: {:?}", err)).clone();
+        assert_eq!(err.cause(), None, "input: {:?}", input);
         match err.into_kind() {
             ErrorKind::Parse(message) => (location.line, location.column, location.offset, message),
             other => panic!("expected a parse error, got: {:?}", other),
