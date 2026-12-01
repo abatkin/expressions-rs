@@ -201,8 +201,13 @@ impl Expression {
     /// Calls come in order of where they start; of calls that start at the same
     /// place, the inner one comes first. Like [`Expression::references`], the
     /// answer is syntactic, and it includes every call, not only those applied
-    /// to a variable's literal path. It builds no references, so checking for
-    /// calls with `calls().next().is_none()` is cheap.
+    /// to a variable's literal path.
+    ///
+    /// The calls are found and sorted before the first is returned: even
+    /// `calls().next()` scans the whole expression, collects the span of every
+    /// call and sorts them. It builds no references, though, so checking for
+    /// calls with `calls().next().is_none()` costs less than
+    /// [`Expression::references`].
     ///
     /// ```
     /// use simple_expressions::types::expression::Expression;

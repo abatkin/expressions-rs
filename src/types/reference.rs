@@ -155,10 +155,17 @@ pub enum PathEnd {
 pub(crate) fn references(expr: &Expression) -> Vec<Reference<'_>> {
     let count = expr.root() + 1;
 
-    // Each node's parent. Children precede parents, so one pass fills it in.
-    let mut parents: Vec<Option<NodeId>> = vec![None; count];
+    // The links a literal path follows: from a node to the group around it,
+    // or to the member, index or call applied to it. A node is the object of
+    // at most one other, and children precede parents, so one pass fills it
+    // in. Arguments, computed indexes and the like get no link; the scan below
+    // finds the variables in them all the same.
+    let mut applied_to: Vec<Option<NodeId>> = vec![None; count];
     for id in 0..count {
-        for_each_child(&expr.node(id).kind, |child| parents[child] = Some(id));
+        match &expr.node(id).kind {
+            NodeKind::Group(object) | NodeKind::Member { object, .. } | NodeKind::Index { object, .. } | NodeKind::Call { callee: object, .. } => applied_to[*object] = Some(id),
+            _ => {}
+        }
     }
 
     let mut refs = Vec::new();
@@ -169,19 +176,18 @@ pub(crate) fn references(expr: &Expression) -> Vec<Reference<'_>> {
         let mut path = Vec::new();
         let mut span = node.span.clone();
         let mut ended_by = PathEnd::End;
-        // Climb while the node we are at is the object of its parent. Each
-        // node is the object of at most one parent, so every node is climbed
-        // through at most once in total.
+        // Every node is climbed through at most once in total, since each has
+        // at most one link out.
         let mut current = id;
-        while let Some(parent) = parents[current] {
+        while let Some(parent) = applied_to[current] {
             let parent_node = expr.node(parent);
             match &parent_node.kind {
                 NodeKind::Group(_) => {}
-                NodeKind::Member { object, field } if *object == current => {
+                NodeKind::Member { field, .. } => {
                     path.push(Accessor::Member(field));
                     span = parent_node.span.clone();
                 }
-                NodeKind::Index { object, index } if *object == current => match literal_index(expr, *index) {
+                NodeKind::Index { index, .. } => match literal_index(expr, *index) {
                     Some(accessor) => {
                         path.push(accessor);
                         span = parent_node.span.clone();
@@ -191,11 +197,11 @@ pub(crate) fn references(expr: &Expression) -> Vec<Reference<'_>> {
                         break;
                     }
                 },
-                NodeKind::Call { callee, .. } if *callee == current => {
+                NodeKind::Call { .. } => {
                     ended_by = PathEnd::Call;
                     break;
                 }
-                _ => break,
+                _ => unreachable!("only groups, members, indexes and calls are linked"),
             }
             current = parent;
         }
@@ -245,38 +251,6 @@ fn ungroup(expr: &Expression, mut id: NodeId) -> NodeId {
     id
 }
 
-fn for_each_child(kind: &NodeKind, mut f: impl FnMut(NodeId)) {
-    match kind {
-        NodeKind::Literal(_) | NodeKind::Var(_) => {}
-        NodeKind::Group(inner) => f(*inner),
-        NodeKind::List(items) => items.iter().copied().for_each(f),
-        NodeKind::Dict(pairs) => {
-            for &(key, value) in pairs.iter() {
-                f(key);
-                f(value);
-            }
-        }
-        NodeKind::Member { object, .. } => f(*object),
-        NodeKind::Index { object, index } => {
-            f(*object);
-            f(*index);
-        }
-        NodeKind::Call { callee, args } => {
-            f(*callee);
-            args.iter().copied().for_each(f);
-        }
-        NodeKind::Unary { operand, .. } => f(*operand),
-        NodeKind::Binary { first, rest } => {
-            f(*first);
-            rest.iter().for_each(|(_, _, operand)| f(*operand));
-        }
-        NodeKind::Power { first, rest } => {
-            f(*first);
-            rest.iter().for_each(|(_, operand)| f(*operand));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,27 +258,13 @@ mod tests {
     use Accessor::{Index, Key, Member};
     use PathEnd::{Call, ComputedIndex, End};
 
-    /// Root, path and end of each reference.
-    fn paths(src: &str) -> Vec<(String, Vec<String>, PathEnd)> {
+    /// Checks the root, path and end of each reference in `src`.
+    #[track_caller]
+    fn assert_paths(src: &str, expected: &[(&str, &[Accessor<'_>], PathEnd)]) {
         let expr = Expression::parse(src).unwrap();
-        expr.references()
-            .map(|r| {
-                let path = r
-                    .path()
-                    .iter()
-                    .map(|a| match a {
-                        Member(m) => format!(".{}", m),
-                        Key(k) => format!("[{:?}]", k),
-                        Index(i) => format!("[{}]", i),
-                    })
-                    .collect();
-                (r.root().to_string(), path, r.ended_by())
-            })
-            .collect()
-    }
-
-    fn p(root: &str, path: &[&str], end: PathEnd) -> (String, Vec<String>, PathEnd) {
-        (root.to_string(), path.iter().map(|s| s.to_string()).collect(), end)
+        let actual: Vec<_> = expr.references().map(|r| (r.root(), r.path().to_vec(), r.ended_by())).collect();
+        let expected: Vec<_> = expected.iter().map(|&(root, path, end)| (root, path.to_vec(), end)).collect();
+        assert_eq!(actual, expected, "{}", src);
     }
 
     /// The text of each reference's `span()`.
@@ -324,8 +284,8 @@ mod tests {
         let r = expr.references().collect::<Vec<_>>();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].root(), r[0].path(), r[0].ended_by(), r[0].root_span(), r[0].span()), ("env", &[][..], End, 0..3, 0..3));
-        assert_eq!(paths("1 + 'a'"), []);
-        assert_eq!(paths("x + x"), [p("x", &[], End), p("x", &[], End)]);
+        assert_paths("1 + 'a'", &[]);
+        assert_paths("x + x", &[("x", &[], End), ("x", &[], End)]);
         assert_eq!(spans("a + b * c"), ["a", "b", "c"]);
     }
 
@@ -336,48 +296,48 @@ mod tests {
         assert_eq!((r.root(), r.path(), r.ended_by(), r.root_span(), r.span()), ("env", &[Member("HOME")][..], End, 0..3, 0..8));
         let expr = Expression::parse("v['k'][-2]").unwrap();
         assert_eq!(expr.references().next().unwrap().path(), [Key("k"), Index(-2)]);
-        assert_eq!(paths("vars['x'].y[0][-1]"), [p("vars", &["[\"x\"]", ".y", "[0]", "[-1]"], End)]);
+        assert_paths("vars['x'].y[0][-1]", &[("vars", &[Key("x"), Member("y"), Index(0), Index(-1)], End)]);
         assert_eq!(spans("vars['x'].y[0][-1] + 1"), ["vars['x'].y[0][-1]"]);
-        assert_eq!(paths("vars.length"), [p("vars", &[".length"], End)]);
+        assert_paths("vars.length", &[("vars", &[Member("length")], End)]);
     }
 
     #[test]
     fn computed_indexes() {
-        assert_eq!(paths("vars[k]"), [p("vars", &[], ComputedIndex), p("k", &[], End)]);
+        assert_paths("vars[k]", &[("vars", &[], ComputedIndex), ("k", &[], End)]);
         assert_eq!(spans("vars[k]"), ["vars", "k"]);
-        assert_eq!(paths("vars.x[k]"), [p("vars", &[".x"], ComputedIndex), p("k", &[], End)]);
+        assert_paths("vars.x[k]", &[("vars", &[Member("x")], ComputedIndex), ("k", &[], End)]);
         assert_eq!(spans("vars.x[k].y"), ["vars.x", "k"]);
-        assert_eq!(paths("vars[a.b]"), [p("vars", &[], ComputedIndex), p("a", &[".b"], End)]);
+        assert_paths("vars[a.b]", &[("vars", &[], ComputedIndex), ("a", &[Member("b")], End)]);
         for src in ["vars[1.5]", "vars[true]", "vars[--1]", "vars[1 + 1]", "vars[!1]", "vars[[0]]", "vars[-1.5]", "vars[-'x']"] {
-            assert_eq!(paths(src), [p("vars", &[], ComputedIndex)], "{}", src);
+            assert_paths(src, &[("vars", &[], ComputedIndex)]);
         }
     }
 
     #[test]
     fn calls_end_the_path() {
-        assert_eq!(paths("f(x)"), [p("f", &[], Call), p("x", &[], End)]);
+        assert_paths("f(x)", &[("f", &[], Call), ("x", &[], End)]);
         assert_eq!(spans("f(x)"), ["f", "x"]);
-        assert_eq!(paths("env.get('HOME', '')"), [p("env", &[".get"], Call)]);
+        assert_paths("env.get('HOME', '')", &[("env", &[Member("get")], Call)]);
         assert_eq!(spans("env.get('HOME', '')"), ["env.get"]);
-        assert_eq!(paths("f(x).y"), [p("f", &[], Call), p("x", &[], End)]);
-        assert_eq!(paths("a.b()"), [p("a", &[".b"], Call)]);
+        assert_paths("f(x).y", &[("f", &[], Call), ("x", &[], End)]);
+        assert_paths("a.b()", &[("a", &[Member("b")], Call)]);
         // a call not applied directly to a literal path is not seen
-        assert_eq!(paths("env[k]()"), [p("env", &[], ComputedIndex), p("k", &[], End)]);
-        assert_eq!(paths("[env.get][0]('HOME', '')"), [p("env", &[".get"], End)]);
-        assert_eq!(paths("(f(x))(y)"), [p("f", &[], Call), p("x", &[], End), p("y", &[], End)]);
+        assert_paths("env[k]()", &[("env", &[], ComputedIndex), ("k", &[], End)]);
+        assert_paths("[env.get][0]('HOME', '')", &[("env", &[Member("get")], End)]);
+        assert_paths("(f(x))(y)", &[("f", &[], Call), ("x", &[], End), ("y", &[], End)]);
     }
 
     #[test]
     fn groups_are_transparent() {
-        assert_eq!(paths("(env).HOME"), [p("env", &[".HOME"], End)]);
-        assert_eq!(paths("(a.b).c"), [p("a", &[".b", ".c"], End)]);
-        assert_eq!(paths("((a).b).c"), [p("a", &[".b", ".c"], End)]);
-        assert_eq!(paths("vars[('x')]"), [p("vars", &["[\"x\"]"], End)]);
-        assert_eq!(paths("vars[(-1)]"), [p("vars", &["[-1]"], End)]);
-        assert_eq!(paths("vars[-(1)]"), [p("vars", &["[-1]"], End)]);
-        assert_eq!(paths("vars[((-((2))))]"), [p("vars", &["[-2]"], End)]);
-        assert_eq!(paths("(f)(x)"), [p("f", &[], Call), p("x", &[], End)]);
-        assert_eq!(paths("(env)[k]"), [p("env", &[], ComputedIndex), p("k", &[], End)]);
+        assert_paths("(env).HOME", &[("env", &[Member("HOME")], End)]);
+        assert_paths("(a.b).c", &[("a", &[Member("b"), Member("c")], End)]);
+        assert_paths("((a).b).c", &[("a", &[Member("b"), Member("c")], End)]);
+        assert_paths("vars[('x')]", &[("vars", &[Key("x")], End)]);
+        assert_paths("vars[(-1)]", &[("vars", &[Index(-1)], End)]);
+        assert_paths("vars[-(1)]", &[("vars", &[Index(-1)], End)]);
+        assert_paths("vars[((-((2))))]", &[("vars", &[Index(-2)], End)]);
+        assert_paths("(f)(x)", &[("f", &[], Call), ("x", &[], End)]);
+        assert_paths("(env)[k]", &[("env", &[], ComputedIndex), ("k", &[], End)]);
     }
 
     #[test]
@@ -403,14 +363,14 @@ mod tests {
 
     #[test]
     fn nested_references() {
-        assert_eq!(paths("{k: 1}"), [p("k", &[], End)]);
-        assert_eq!(paths("{'k': v.w}"), [p("v", &[".w"], End)]);
-        assert_eq!(paths("[a, b.c, d[0]]"), [p("a", &[], End), p("b", &[".c"], End), p("d", &["[0]"], End)]);
-        assert_eq!(paths("-a.b ^ c"), [p("a", &[".b"], End), p("c", &[], End)]);
-        assert_eq!(paths("!a || b && c"), [p("a", &[], End), p("b", &[], End), p("c", &[], End)]);
+        assert_paths("{k: 1}", &[("k", &[], End)]);
+        assert_paths("{'k': v.w}", &[("v", &[Member("w")], End)]);
+        assert_paths("[a, b.c, d[0]]", &[("a", &[], End), ("b", &[Member("c")], End), ("d", &[Index(0)], End)]);
+        assert_paths("-a.b ^ c", &[("a", &[Member("b")], End), ("c", &[], End)]);
+        assert_paths("!a || b && c", &[("a", &[], End), ("b", &[], End), ("c", &[], End)]);
         // syntactic: the skipped operand is reported too
-        assert_eq!(paths("false && b"), [p("b", &[], End)]);
-        assert_eq!(paths("f(g(x), y[z])"), [p("f", &[], Call), p("g", &[], Call), p("x", &[], End), p("y", &[], ComputedIndex), p("z", &[], End)]);
+        assert_paths("false && b", &[("b", &[], End)]);
+        assert_paths("f(g(x), y[z])", &[("f", &[], Call), ("g", &[], Call), ("x", &[], End), ("y", &[], ComputedIndex), ("z", &[], End)]);
     }
 
     #[test]
