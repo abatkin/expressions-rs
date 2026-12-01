@@ -9,6 +9,7 @@ use crate::parser::{self, ParseOptions};
 use crate::types::coerce::Coercions;
 use crate::types::error::{Error, Result};
 use crate::types::primitive::Primitive;
+use crate::types::reference::{self, Reference};
 use crate::types::value::Value;
 
 /// A parsed expression, ready to be evaluated any number of times.
@@ -169,6 +170,50 @@ impl Expression {
     /// [`Expression::span`].
     pub fn as_str(&self) -> &str {
         &self.inner.source[self.span()]
+    }
+
+    /// Every variable the expression reads, without evaluating it: one
+    /// [`Reference`] per occurrence, so `x + x` gives two, in order of where
+    /// each variable's name starts in the source.
+    ///
+    /// The answer is syntactic: it includes variables in an operand that `&&`
+    /// or `||` would skip. See the [`reference`](mod@reference) module for
+    /// what each reference reports and what it means.
+    ///
+    /// ```
+    /// use simple_expressions::types::expression::Expression;
+    /// use simple_expressions::types::reference::{Accessor, PathEnd};
+    ///
+    /// let expr = Expression::parse("(env).HOME + f(x).y").unwrap();
+    /// let refs: Vec<_> = expr.references().collect();
+    /// assert_eq!(refs.iter().map(|r| r.root()).collect::<Vec<_>>(), ["env", "f", "x"]);
+    /// assert_eq!(refs[0].path(), [Accessor::Member("HOME")]);
+    /// assert_eq!(&expr.source()[refs[0].span()], "(env).HOME");
+    /// assert_eq!(refs[1].ended_by(), PathEnd::Call);
+    /// ```
+    pub fn references(&self) -> impl Iterator<Item = Reference<'_>> {
+        reference::references(self).into_iter()
+    }
+
+    /// The byte range of every call in the expression, from the start of the
+    /// callee through the closing parenthesis, in [`Expression::source`].
+    ///
+    /// Calls come in order of where they start; of calls that start at the same
+    /// place, the inner one comes first. Like [`Expression::references`], the
+    /// answer is syntactic, and it includes every call, not only those applied
+    /// to a variable's literal path. It builds no references, so checking for
+    /// calls with `calls().next().is_none()` is cheap.
+    ///
+    /// ```
+    /// use simple_expressions::types::expression::Expression;
+    ///
+    /// let expr = Expression::parse("g(f(x)(y))").unwrap();
+    /// let calls: Vec<_> = expr.calls().map(|span| &expr.source()[span]).collect();
+    /// assert_eq!(calls, ["g(f(x)(y))", "f(x)", "f(x)(y)"]);
+    /// assert!(Expression::parse("a.b[0] + 1").unwrap().calls().next().is_none());
+    /// ```
+    pub fn calls(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        reference::calls(self).into_iter()
     }
 
     /// Children must precede their parents, and the root must be last.

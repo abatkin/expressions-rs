@@ -6,5 +6,6 @@ pub mod function;
 pub mod list;
 pub mod object;
 pub mod primitive;
+pub mod reference;
 mod string_members;
 pub mod value;

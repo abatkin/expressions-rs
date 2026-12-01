@@ -8,6 +8,7 @@ use crate::parser;
 use crate::types::coerce::{Coercions, STANDARD};
 use crate::types::error::Result;
 use crate::types::expression::Expression;
+use crate::types::reference::Reference;
 use crate::types::value::Value;
 
 /// A string with zero or more `${...}` expressions, parsed but not evaluated.
@@ -141,6 +142,35 @@ impl Template {
             [Segment::Literal(s)] => Some(s),
             _ => None,
         }
+    }
+
+    /// Every variable the template's expressions read, without evaluating
+    /// them, as [`Expression::references`] gives for each `${...}` in turn.
+    /// Spans are positions in the whole template.
+    ///
+    /// ```
+    /// use simple_expressions::template::Template;
+    ///
+    /// let t = Template::parse("${env.HOME}/bin:${profile}/bin").unwrap();
+    /// let refused: Vec<_> = t.references().filter(|r| r.root() != "env").map(|r| (r.root(), r.span())).collect();
+    /// assert_eq!(refused, [("profile", 18..25)]);
+    /// ```
+    pub fn references(&self) -> impl Iterator<Item = Reference<'_>> {
+        self.expressions().flat_map(Expression::references)
+    }
+
+    /// The byte range of every call in the template's expressions, as
+    /// [`Expression::calls`] gives for each `${...}` in turn. Spans are
+    /// positions in the whole template.
+    pub fn calls(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.expressions().flat_map(Expression::calls)
+    }
+
+    fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.segments.iter().filter_map(|segment| match segment {
+            Segment::Expression { expr, .. } => Some(expr),
+            Segment::Literal(_) => None,
+        })
     }
 
     /// Evaluate every expression, rendered with `Display`, and join the results to
