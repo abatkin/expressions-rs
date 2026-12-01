@@ -14,6 +14,7 @@ pub fn new(items: Vec<Value>) -> Value {
 
 /// A list. Dropping, comparing and displaying one need only a small, fixed
 /// amount of native stack, however deeply lists and dictionaries nest in it.
+#[derive(Clone)]
 pub struct ListObject {
     list: Vec<Value>,
 }
@@ -25,12 +26,6 @@ impl ListObject {
 
     pub(crate) fn items(&self) -> &[Value] {
         &self.list
-    }
-
-    /// A copy of this list, for a closure to hold: dropping it then goes
-    /// through [`ListObject`]'s `Drop`, which does not recurse.
-    fn copy(&self) -> Rc<ListObject> {
-        Rc::new(ListObject::new(self.list.clone()))
     }
 }
 
@@ -49,11 +44,13 @@ impl Object for ListObject {
         match name {
             "length" => Ok(Value::from(self.list.len() as i64)),
             "contains" => {
-                let base = self.copy();
+                // a list, not a bare `Vec`, so dropping the closure does not recurse
+                let base = self.clone();
                 Ok(function::method1(move |arg: &Value, _cx: &Context| Ok(Value::from(base.list.iter().any(|v| v == arg)))))
             }
             "get" => {
-                let base = self.copy();
+                // a list, not a bare `Vec`, so dropping the closure does not recurse
+                let base = self.clone();
                 Ok(function::new(Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
                         return Err(ErrorKind::Custom("expected 2 args".into()).into());
@@ -71,7 +68,8 @@ impl Object for ListObject {
                 })))
             }
             "join" => {
-                let base = self.copy();
+                // a list, not a bare `Vec`, so dropping the closure does not recurse
+                let base = self.clone();
                 Ok(function::method1(move |arg: &Value, _cx: &Context| {
                     let joiner = if let Value::Primitive(Primitive::Str(s)) = arg {
                         s.clone()

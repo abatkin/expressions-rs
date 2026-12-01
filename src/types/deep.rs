@@ -2,8 +2,9 @@
 //! recursing, so values nested however deeply need only a small, fixed amount
 //! of native stack.
 //!
-//! Each walk recognises [`ListObject`] and [`DictObject`] by downcasting and
-//! keeps its own work on the heap. Any other object is handed its own `Drop`,
+//! Each walk recognises [`ListObject`] and [`DictObject`] by their concrete
+//! type, not by what a host's `as_any` returns, and keeps its own work on the
+//! heap. Any other object is handed its own `Drop`,
 //! `equals` or `as_string`, which use whatever stack they use: the guarantee
 //! covers built-in lists and dictionaries only.
 //!
@@ -12,11 +13,17 @@
 //! the calls, where a comparison stops, and whether `as_string` or `display`
 //! renders an object.
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::collections::btree_map;
 use std::fmt::Write;
+use std::iter::Zip;
+use std::mem::ManuallyDrop;
+use std::slice;
 
 use crate::types::dict::DictObject;
 use crate::types::list::ListObject;
+use crate::types::object::Object;
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 
@@ -25,7 +32,11 @@ use crate::types::value::Value;
 thread_local! {
     /// Children of lists and dictionaries freed on this thread, waiting to be
     /// dropped. `None` when no drop loop is running.
-    static PENDING: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
+    ///
+    /// It needs no destructor, so it is still there while other thread-locals
+    /// are destroyed at thread exit, including any of the host's holding deep
+    /// values. Nothing is left in it to leak: the loop always leaves it `None`.
+    static PENDING: ManuallyDrop<RefCell<Option<Vec<Value>>>> = const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
 /// Drop `children`, the contents of a list or dictionary being dropped.
@@ -40,9 +51,9 @@ pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
     if children.peek().is_none() {
         return;
     }
-    // `Some(true)`: this call starts the loop. If the queue is unavailable,
-    // as during thread shutdown, the children are dropped with the closure,
-    // recursively.
+    // `Some(true)`: this call starts the loop. On targets whose thread-locals
+    // can be unavailable even without a destructor, the children are then
+    // dropped with the closure, recursively.
     let starts_loop = PENDING.try_with(move |pending| {
         let Ok(mut pending) = pending.try_borrow_mut() else {
             return false;
@@ -83,59 +94,64 @@ pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
 
 // Equality
 
-enum Compare<'a> {
-    Values(&'a Value, &'a Value),
-    Keys(&'a str, &'a str),
+/// Concrete type `T`, if `obj` is one. Asks the object itself rather than its
+/// `as_any`, which a host may implement to return something else.
+fn concrete<T: 'static>(obj: &dyn Object) -> Option<&T> {
+    (obj as &dyn Any).downcast_ref::<T>()
 }
 
-/// Pending comparisons, the next on top.
+/// Two lists or dictionaries being compared, one pair of children at a time.
+enum Frame<'a> {
+    Lists(Zip<slice::Iter<'a, Value>, slice::Iter<'a, Value>>),
+    Dicts(Zip<btree_map::Iter<'a, String, Value>, btree_map::Iter<'a, String, Value>>),
+}
+
+/// The lists and dictionaries being compared, innermost on top. It holds one
+/// frame per level of nesting, however long the lists are.
 #[derive(Default)]
 struct Comparisons<'a> {
-    stack: Vec<Compare<'a>>,
+    stack: Vec<Frame<'a>>,
 }
 
 impl<'a> Comparisons<'a> {
-    /// Queue the elements of two lists, if they are the same length. Pushed in
-    /// reverse, so they are compared in order.
+    /// Start comparing the elements of two lists, in order, if they are the
+    /// same length.
     fn lists(&mut self, a: &'a ListObject, b: &'a ListObject) -> bool {
         let (a, b) = (a.items(), b.items());
         if a.len() != b.len() {
             return false;
         }
-        self.stack.extend(a.iter().zip(b).rev().map(|(a, b)| Compare::Values(a, b)));
+        self.stack.push(Frame::Lists(a.iter().zip(b)));
         true
     }
 
-    /// Queue the entries of two dictionaries, if they are the same size: each
-    /// key, then its value, in key order.
+    /// Start comparing the entries of two dictionaries, if they are the same
+    /// size: each key, then its value, in key order.
     fn dicts(&mut self, a: &'a DictObject, b: &'a DictObject) -> bool {
         let (a, b) = (a.entries(), b.entries());
         if a.len() != b.len() {
             return false;
         }
-        for ((ka, va), (kb, vb)) in a.iter().zip(b).rev() {
-            self.stack.push(Compare::Values(va, vb));
-            self.stack.push(Compare::Keys(ka, kb));
-        }
+        self.stack.push(Frame::Dicts(a.iter().zip(b)));
         true
     }
 
     /// Compare `a` with `b` as `Value::eq` does: an object on the left decides,
-    /// otherwise one on the right. A built-in list or dictionary on either side
-    /// queues its children instead of comparing them; any other object is
-    /// asked with `equals`.
+    /// otherwise one on the right. If that object is a built-in list or
+    /// dictionary, its children are compared next, as its `equals` would;
+    /// any other object is asked with `equals`.
     fn step(&mut self, a: &'a Value, b: &'a Value) -> bool {
         let (obj, other) = match (a, b) {
             (Value::Primitive(p1), Value::Primitive(p2)) => return p1 == p2,
             (Value::Object(obj), other) => (obj, other),
             (other, Value::Object(obj)) => (obj, other),
         };
-        if let Some(list) = obj.as_any().downcast_ref::<ListObject>() {
+        if let Some(list) = concrete::<ListObject>(&**obj) {
             match as_object::<ListObject>(other) {
                 Some(other) => self.lists(list, other),
                 None => false,
             }
-        } else if let Some(dict) = obj.as_any().downcast_ref::<DictObject>() {
+        } else if let Some(dict) = concrete::<DictObject>(&**obj) {
             match as_object::<DictObject>(other) {
                 Some(other) => self.dicts(dict, other),
                 None => false,
@@ -145,21 +161,35 @@ impl<'a> Comparisons<'a> {
         }
     }
 
-    /// Run the queued comparisons, stopping at the first that fails.
+    /// Compare the remaining children, depth first, stopping at the first
+    /// mismatch.
     fn run(mut self) -> bool {
-        while let Some(next) = self.stack.pop() {
-            let equal = match next {
-                Compare::Values(a, b) => self.step(a, b),
-                Compare::Keys(a, b) => a == b,
+        while let Some(frame) = self.stack.last_mut() {
+            let next = match frame {
+                Frame::Lists(pairs) => pairs.next(),
+                Frame::Dicts(pairs) => match pairs.next() {
+                    Some(((ka, _), (kb, _))) if ka != kb => return false,
+                    Some(((_, va), (_, vb))) => Some((va, vb)),
+                    None => None,
+                },
             };
-            if !equal {
-                return false;
+            match next {
+                Some((a, b)) => {
+                    if !self.step(a, b) {
+                        return false;
+                    }
+                }
+                None => {
+                    self.stack.pop();
+                }
             }
         }
         true
     }
 }
 
+/// The other operand as `T`, as the built-in types' `equals` has always
+/// recognised it: through its `as_any`.
 fn as_object<T: 'static>(value: &Value) -> Option<&T> {
     match value {
         Value::Object(obj) => obj.as_any().downcast_ref::<T>(),
@@ -236,9 +266,9 @@ impl<'a> Renderer<'a> {
             Value::Primitive(Primitive::Float(f)) => write!(self.out, "{}", f).expect("writing to a String"),
             Value::Primitive(Primitive::Bool(b)) => write!(self.out, "{}", b).expect("writing to a String"),
             Value::Object(obj) => {
-                if let Some(list) = obj.as_any().downcast_ref::<ListObject>() {
+                if let Some(list) = concrete::<ListObject>(&**obj) {
                     self.list(list);
-                } else if let Some(dict) = obj.as_any().downcast_ref::<DictObject>() {
+                } else if let Some(dict) = concrete::<DictObject>(&**obj) {
                     self.dict(dict);
                 } else {
                     let text = obj.as_string().unwrap_or_else(|| obj.display());

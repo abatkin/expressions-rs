@@ -23,6 +23,7 @@ pub fn new_string_dict(map: BTreeMap<String, String>) -> DictObject {
 /// A dictionary. Dropping, comparing and displaying one need only a small,
 /// fixed amount of native stack, however deeply lists and dictionaries nest in
 /// it.
+#[derive(Clone)]
 pub struct DictObject {
     map: BTreeMap<String, Value>,
 }
@@ -34,12 +35,6 @@ impl DictObject {
 
     pub(crate) fn entries(&self) -> &BTreeMap<String, Value> {
         &self.map
-    }
-
-    /// A copy of this dictionary, for a closure to hold: dropping it then goes
-    /// through [`DictObject`]'s `Drop`, which does not recurse.
-    fn copy(&self) -> Rc<DictObject> {
-        Rc::new(DictObject::new(self.map.clone()))
     }
 }
 
@@ -61,12 +56,13 @@ impl Object for DictObject {
                 Ok(function::method0(move |_cx| Ok(list::new(keys.clone()))))
             }
             "values" => {
-                // held as a list, so dropping it does not recurse
-                let vals = Rc::new(ListObject::new(self.map.values().cloned().collect()));
-                Ok(method0(move |_cx| Ok(list::new(vals.items().to_vec()))))
+                // a list, not a bare `Vec`, so dropping the closure does not recurse
+                let vals = ListObject::new(self.map.values().cloned().collect());
+                Ok(method0(move |_cx| Ok(Value::Object(Rc::new(vals.clone())))))
             }
             "contains" => {
-                let base = self.copy();
+                // a dictionary, not a bare map, so dropping the closure does not recurse
+                let base = self.clone();
                 Ok(function::method1(move |arg: &Value, _cx: &Context| {
                     if let Value::Primitive(Primitive::Str(s)) = arg {
                         Ok(Value::from(base.map.contains_key(s)))
@@ -76,7 +72,8 @@ impl Object for DictObject {
                 }))
             }
             "get" => {
-                let base = self.copy();
+                // a dictionary, not a bare map, so dropping the closure does not recurse
+                let base = self.clone();
                 Ok(function::new(std::rc::Rc::new(move |args: &[Value], _cx: &Context| {
                     if args.len() != 2 {
                         return Err(ErrorKind::Custom("expected 2 args".into()).into());

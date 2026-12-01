@@ -29,6 +29,7 @@
 ### Added
 
 - `Expression::evaluate` and `Expression::evaluate_with`, and `source`, `span` and `as_str` for the text an expression was parsed from.
+- `Clone` for `ListObject` and `DictObject`.
 
 ### Removed
 

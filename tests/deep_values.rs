@@ -416,3 +416,66 @@ fn equality_asks_the_same_objects_in_the_same_order_as_before() {
     assert!(a == b);
     assert_eq!(take(), vec![(1, "10".to_string()), (2, "20".to_string())]);
 }
+
+thread_local! {
+    static KEPT: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// A deep value the host keeps in a thread-local is dropped at thread exit,
+/// possibly after the library's own thread-locals are gone.
+#[test]
+fn a_deep_value_in_a_host_thread_local_drops_at_thread_exit() {
+    for (_, build, _) in shapes() {
+        on_stack(move || {
+            // Thread-local destructors run in reverse order of first use, so
+            // touching `KEPT` before any list is dropped makes its destructor
+            // run last.
+            KEPT.with(|_| {});
+            drop(list::new(vec![list::new(vec![])]));
+            let value = build(DEPTH);
+            KEPT.with(|kept| *kept.borrow_mut() = Some(value));
+        });
+    }
+}
+
+/// Wraps a list, which its `as_any` returns, but compares and renders as
+/// itself.
+struct Wrapped {
+    inner: list::ListObject,
+}
+
+impl Object for Wrapped {
+    fn type_name(&self) -> &'static str {
+        "wrapped"
+    }
+    fn equals(&self, _: &Value) -> bool {
+        false
+    }
+    fn as_string(&self) -> Option<String> {
+        Some("wrapped".into())
+    }
+    fn as_any(&self) -> &dyn Any {
+        &self.inner
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        &mut self.inner
+    }
+}
+
+#[test]
+fn a_host_object_whose_as_any_returns_a_list_keeps_its_own_equals_and_as_string() {
+    let wrapped = Value::Object(Rc::new(Wrapped { inner: list::ListObject::new(vec![]) }));
+    let empty = list::new(vec![]);
+
+    // on the left, its own `equals` decides
+    assert!(wrapped != empty);
+    assert!(list::new(vec![wrapped.clone()]) != list::new(vec![empty.clone()]));
+    // on the right, a built-in list on the left recognises it through
+    // `as_any`, as it always has
+    assert!(empty == wrapped);
+    assert!(list::new(vec![empty.clone()]) == list::new(vec![wrapped.clone()]));
+
+    assert_eq!(wrapped.to_string(), "wrapped");
+    assert_eq!(list::new(vec![wrapped.clone()]).to_string(), "[wrapped]");
+    assert_eq!(format!("{:?}", list::new(vec![wrapped])), "[wrapped]");
+}
