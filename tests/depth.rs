@@ -4,8 +4,8 @@
 //! recursed per level would need even at the default limit. Deep input that is
 //! malformed or over the limit must fail with a parse error, not overflow.
 //!
-//! The expressions evaluate to scalars: dropping deeply nested list and
-//! dictionary *values* may still recurse, and is out of scope here.
+//! The expressions evaluate to scalars. Deeply nested list and dictionary
+//! *values* are covered by `deep_values.rs`.
 
 use std::any::Any;
 use std::rc::Rc;

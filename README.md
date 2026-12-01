@@ -11,6 +11,7 @@ A small expression language for Rust programs: variables, function calls, simple
 - Errors point at the failing part of the source, with line, column and a caret snippet
 - Pluggable coercion rules (truthiness, what counts as a number)
 - Parsing, evaluation and disposal that don't recurse, so deeply nested input needs no extra native stack; nesting depth is bounded by a configurable limit
+- Built-in lists and dictionaries drop, compare and display without recursing, however deeply the values a host builds from them nest
 
 The language reference and full API are in the [crate documentation](https://docs.rs/simple-expressions).
 

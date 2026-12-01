@@ -62,13 +62,14 @@ impl Debug for Value {
     }
 }
 
+/// Two primitives compare as primitives. Otherwise an object on the left
+/// decides, with [`Object::equals`], or else the object on the right.
+///
+/// Built-in lists and dictionaries are compared without recursing, so this needs
+/// only a small, fixed amount of native stack however deeply they nest.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::Primitive(p1), Value::Primitive(p2)) => p1 == p2,
-            (Value::Object(obj1), other) => obj1.equals(other),
-            (other, Value::Object(obj2)) => obj2.equals(other),
-        }
+        crate::types::deep::equal(self, other)
     }
 }
 

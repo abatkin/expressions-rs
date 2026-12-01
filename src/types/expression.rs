@@ -19,8 +19,13 @@ use crate::types::value::Value;
 /// is cheap to clone and safe to share between threads.
 ///
 /// Parsing, evaluating and dropping one do not recurse, however deeply it nests,
-/// so they need only a small, fixed amount of native stack. Resolvers, objects
-/// and functions it calls need whatever stack they use themselves.
+/// so they need only a small, fixed amount of native stack. Nor do dropping,
+/// comparing (`==`) and displaying (as in a template) built-in lists and
+/// dictionaries, however deeply the values passed in nest: see [`Object`] for
+/// where that stops. Resolvers, and host objects and functions it calls, need
+/// whatever stack they use themselves.
+///
+/// [`Object`]: crate::types::object::Object
 ///
 /// ```
 /// use simple_expressions::evaluator::VariableResolver;
