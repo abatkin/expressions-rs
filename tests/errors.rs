@@ -93,6 +93,10 @@ fn error_from_a_host_function() {
     assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
     assert_eq!(location(&err), (6, 2, 5, "2 | b ${add(1)}\n  |     ^^^^^^"));
     assert_eq!(err.to_string(), "need 2 args at line 2, column 5\n2 | b ${add(1)}\n  |     ^^^^^^");
+    // it had no location of its own, so it has no cause, and a reporter
+    // walking the chain shows it once
+    assert!(std::error::Error::source(&err).is_none());
+    assert_eq!(err.cause(), None);
 }
 
 #[test]
@@ -147,20 +151,6 @@ fn chain(err: &Error) -> Vec<&Error> {
 /// The chain as a reporter like `anyhow` prints it: each error's message.
 fn report(err: &Error) -> String {
     chain(err).iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\ncaused by: ")
-}
-
-/// A host error with no location of its own is located at the call, with no
-/// cause, so a reporter shows it once.
-#[test]
-fn fresh_host_error_has_no_cause() {
-    let err = evaluate_with("1 + add(1)", &Vars, &STANDARD).unwrap_err();
-    assert_eq!(err.kind(), &ErrorKind::Custom("need 2 args".into()));
-    assert_eq!(location(&err), (4, 1, 5, "1 | 1 + add(1)\n  |     ^^^^^^"));
-    assert!(std::error::Error::source(&err).is_none());
-    assert_eq!(err.cause(), None);
-    let report = report(&err);
-    assert_eq!(report.matches("need 2 args").count(), 1, "{}", report);
-    assert_eq!(report, "need 2 args at line 1, column 5\n1 | 1 + add(1)\n  |     ^^^^^^");
 }
 
 /// A render callback evaluates `load()`, and `load` returns the error from

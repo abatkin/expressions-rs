@@ -51,8 +51,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// ```
 ///
 /// Two errors are equal when their kinds, locations and whole chains of causes
-/// are equal.
-#[derive(Debug, Clone, PartialEq)]
+/// are equal. Cloning, comparing, formatting with `Debug` and dropping an error
+/// walk its chain of causes without recursing, so a long chain needs no more
+/// native stack than a short one.
 pub struct Error {
     kind: ErrorKind,
     // Boxed, so that a `Result` carrying one stays small. Only a located error
@@ -60,10 +61,20 @@ pub struct Error {
     located: Option<Box<Located>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 struct Located {
     location: Location,
     cause: Option<Error>,
+}
+
+/// Drops the chain of causes one link at a time. Each cause is detached from
+/// its own cause before it is dropped, so no drop goes deeper than one link.
+impl Drop for Located {
+    fn drop(&mut self) {
+        let mut next = self.cause.take();
+        while let Some(mut error) = next {
+            next = error.located.as_mut().and_then(|located| located.cause.take());
+        }
+    }
 }
 
 /// The kinds of [`Error`].
@@ -190,16 +201,79 @@ impl Error {
     /// of the same kind instead.
     pub(crate) fn located(self, source: &str, span: Range<usize>) -> Self {
         let location = Location::new(source, span);
-        match self.located {
-            None => Self {
-                kind: self.kind,
-                located: Some(Box::new(Located { location, cause: None })),
-            },
-            Some(_) => Self {
-                kind: self.kind.clone(),
-                located: Some(Box::new(Located { location, cause: Some(self) })),
-            },
+        let (kind, cause) = match self.located {
+            None => (self.kind, None),
+            Some(_) => (self.kind.clone(), Some(self)),
+        };
+        Self {
+            kind,
+            located: Some(Box::new(Located { location, cause })),
         }
+    }
+
+    /// This error, then each cause in turn.
+    fn chain(&self) -> impl Iterator<Item = &Error> {
+        std::iter::successors(Some(self), |error| error.cause())
+    }
+}
+
+/// Rebuilds the chain from its innermost error outwards.
+impl Clone for Error {
+    fn clone(&self) -> Self {
+        let links: Vec<&Error> = self.chain().collect();
+        let mut cause = None;
+        for link in links.into_iter().rev() {
+            let located = link.located.as_deref().map(|located| {
+                Box::new(Located {
+                    location: located.location.clone(),
+                    cause: cause.take(),
+                })
+            });
+            cause = Some(Error { kind: link.kind.clone(), located });
+        }
+        cause.expect("a chain has at least one error")
+    }
+}
+
+/// Compares the chains link by link.
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        let (mut ours, mut theirs) = (self.chain(), other.chain());
+        loop {
+            match (ours.next(), theirs.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if a.kind == b.kind && a.location() == b.location() => {}
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// The kind and location, then, if there are any, the causes as a flat list,
+/// outermost first.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// One error's kind and location, without its causes.
+        struct Link<'a>(&'a Error);
+        impl fmt::Debug for Link<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("Error").field("kind", &self.0.kind).field("location", &self.0.location()).finish()
+            }
+        }
+        /// The causes of an error, as a list of links.
+        struct Causes<'a>(&'a Error);
+        impl fmt::Debug for Causes<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.chain().skip(1).map(Link)).finish()
+            }
+        }
+
+        let mut out = f.debug_struct("Error");
+        out.field("kind", &self.kind).field("location", &self.location());
+        if self.cause().is_some() {
+            out.field("causes", &Causes(self));
+        }
+        out.finish()
     }
 }
 
@@ -359,5 +433,37 @@ mod tests {
         let plain = Error::from(ErrorKind::Custom("bad".into())).located("f()", 0..3);
         assert_eq!((a.kind(), a.location()), (plain.kind(), plain.location()));
         assert_ne!(a, plain);
+    }
+
+    /// A chain as long as a host can build, by returning the previous error
+    /// from each callback, is cloned, compared, formatted and dropped on a
+    /// small stack.
+    #[test]
+    fn a_long_chain_needs_no_more_stack() {
+        const DEPTH: usize = 100_000;
+        let run = || {
+            let mut err = Error::from(ErrorKind::Custom("bad".into()));
+            for _ in 0..DEPTH {
+                err = err.located("f()", 0..3);
+            }
+            assert_eq!(err.chain().count(), DEPTH);
+            let copy = err.clone();
+            assert_eq!(copy, err);
+            assert_eq!(format!("{:?}", copy).matches("Error {").count(), DEPTH);
+            drop(err);
+            drop(copy);
+        };
+        std::thread::Builder::new().stack_size(64 * 1024).spawn(run).unwrap().join().expect("the thread failed");
+    }
+
+    #[test]
+    fn debug_lists_the_causes_outermost_first() {
+        let fresh = Error::from(ErrorKind::DivideByZero);
+        assert_eq!(format!("{:?}", fresh), "Error { kind: DivideByZero, location: None }");
+        let err = fresh.located("1/0", 1..2).located("f()", 0..3);
+        let debug = format!("{:?}", err);
+        assert!(debug.starts_with("Error { kind: DivideByZero, location: Some(Location { offset: 0, end: 3,"), "{}", debug);
+        assert!(debug.contains(", causes: [Error { kind: DivideByZero, location: Some(Location { offset: 1, end: 2,"), "{}", debug);
+        assert_eq!(debug.matches("Error {").count(), 2, "{}", debug);
     }
 }
