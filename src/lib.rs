@@ -5,6 +5,9 @@
 //! [`Expression::parse`](types::expression::Expression::parse) or
 //! [`Template::parse`](template::Template::parse), and evaluate as often as you
 //! like. Errors are [`types::error::Error`]s, located in the source text.
+//! To check what an expression reads before evaluating it, ask it for its
+//! [`references`](types::expression::Expression::references) and
+//! [`calls`](types::expression::Expression::calls); see [`types::reference`].
 //!
 //! # Language
 //!

@@ -8,6 +8,7 @@ use crate::parser;
 use crate::types::coerce::{Coercions, STANDARD};
 use crate::types::error::Result;
 use crate::types::expression::Expression;
+use crate::types::reference::Reference;
 use crate::types::value::Value;
 
 /// A string with zero or more `${...}` expressions, parsed but not evaluated.
@@ -143,6 +144,35 @@ impl Template {
         }
     }
 
+    /// Every variable the template's expressions read, without evaluating
+    /// them, as [`Expression::references`] gives for each `${...}` in turn.
+    /// Spans are positions in the whole template.
+    ///
+    /// ```
+    /// use simple_expressions::template::Template;
+    ///
+    /// let t = Template::parse("${env.HOME}/bin:${profile}/bin").unwrap();
+    /// let refused: Vec<_> = t.references().filter(|r| r.root() != "env").map(|r| (r.root(), r.span())).collect();
+    /// assert_eq!(refused, [("profile", 18..25)]);
+    /// ```
+    pub fn references(&self) -> impl Iterator<Item = Reference<'_>> {
+        self.expressions().flat_map(Expression::references)
+    }
+
+    /// The byte range of every call in the template's expressions, as
+    /// [`Expression::calls`] gives for each `${...}` in turn. Spans are
+    /// positions in the whole template.
+    pub fn calls(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.expressions().flat_map(Expression::calls)
+    }
+
+    fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.segments.iter().filter_map(|segment| match segment {
+            Segment::Expression { expr, .. } => Some(expr),
+            Segment::Literal(_) => None,
+        })
+    }
+
     /// Evaluate every expression, rendered with `Display`, and join the results to
     /// the literal text.
     ///
@@ -165,7 +195,9 @@ impl Template {
     ///
     /// `render` is called once per expression, left to right, after it evaluates
     /// successfully. An `Err` from it is returned with its kind unchanged,
-    /// located at the whole `${...}` whose value it rejected.
+    /// located at the whole `${...}` whose value it rejected. If it already had
+    /// a location, in some other source, it becomes the returned error's
+    /// [`cause`](crate::types::error::Error::cause).
     ///
     /// ```
     /// use simple_expressions::evaluator::VariableResolver;
@@ -532,15 +564,16 @@ mod tests {
         assert_eq!(err.location().unwrap().snippet, "2 | two ${{'a': 1}}\n  |     ^^^^^^^^^^^");
     }
 
-    /// A render error located in some other source is relocated into this
-    /// template, keeping its kind.
+    /// A render error located in some other source is located again in this
+    /// template, keeping its kind, with the render error as its cause.
     #[test]
-    fn located_render_errors_are_relocated() {
+    fn located_render_errors_become_the_cause() {
         let elsewhere = Template::parse("0123456789 ${nope}").unwrap().evaluate(&Vars).unwrap_err();
         let t = Template::parse("a ${x}").unwrap();
         let err = t.evaluate_rendered(&Vars, &STANDARD, |_| Err(elsewhere.clone())).unwrap_err();
         assert_eq!(err.kind(), elsewhere.kind());
         assert_eq!(err.location().unwrap().span(), 2..6);
+        assert_eq!(err.cause(), Some(&elsewhere));
     }
 
     #[test]

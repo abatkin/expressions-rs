@@ -135,7 +135,9 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     /// failed; the operator token in a run of binary operators or `^`; the
     /// unary operation; or the dictionary key that is not a string. Every
     /// operand is evaluated before its operation's type checks, so a type error
-    /// is located at the operation rather than at an operand.
+    /// is located at the operation rather than at an operand. An error from
+    /// host code that already has a location, in some other source, is kept as
+    /// the [`cause`](Error::cause) of the located error.
     ///
     /// Uses an explicit work stack rather than recursion, so the native stack
     /// it needs does not grow with how deeply `expr` nests, nor with how deeply
@@ -1288,6 +1290,8 @@ mod tests {
     fn located_at<'a>(src: &'a str, coercions: &dyn Coercions) -> (usize, &'a str, String) {
         let err = parser::parse_expression(src).unwrap().evaluate_with(&MockResolver::new(), coercions).unwrap_err();
         let location = err.location().unwrap_or_else(|| panic!("{:?}: no location in {:?}", src, err));
+        // the evaluator locates each of its own errors once, so none has a cause
+        assert_eq!(err.cause(), None, "{:?}", src);
         (location.offset, &src[location.span()], err.kind().to_string())
     }
 
