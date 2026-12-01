@@ -238,14 +238,10 @@ impl Clone for Error {
 /// Compares the chains link by link.
 impl PartialEq for Error {
     fn eq(&self, other: &Self) -> bool {
-        let (mut ours, mut theirs) = (self.chain(), other.chain());
-        loop {
-            match (ours.next(), theirs.next()) {
-                (None, None) => return true,
-                (Some(a), Some(b)) if a.kind == b.kind && a.location() == b.location() => {}
-                _ => return false,
-            }
+        fn fields(error: &Error) -> (&ErrorKind, Option<&Location>) {
+            (error.kind(), error.location())
         }
+        self.chain().map(fields).eq(other.chain().map(fields))
     }
 }
 
