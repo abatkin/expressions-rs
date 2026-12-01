@@ -28,6 +28,8 @@
 ### Added
 
 - `Expression::evaluate` and `Expression::evaluate_with`, and `source`, `span` and `as_str` for the text an expression was parsed from.
+- `Expression::references` and `Template::references` report every variable an expression reads, without evaluating it, so a host can validate an expression or evaluate named values in dependency order. Each `types::reference::Reference` gives the root name, its literal path of members, string keys and integer indices (`Accessor`), what ended the path (`PathEnd`: the end, a computed index, or a call), and the spans of the root and of the whole path. The answer is syntactic: it includes operands that `&&` and `||` would skip. (#18)
+- `Expression::calls` and `Template::calls` report the span of every call site, for hosts that refuse calls. (#18)
 
 ### Removed
 
