@@ -9,6 +9,7 @@ A small expression language for Rust programs: variables, function calls, simple
 - Templates: `"Hello ${name}!"`
 - Parse once, evaluate many times; parsed expressions are `Send + Sync` and cheap to clone
 - Errors point at the failing part of the source, with line, column and a caret snippet
+- Find the variables and calls an expression uses without evaluating it (`references()`, `calls()`), to validate it up front or evaluate values in dependency order
 - Pluggable coercion rules (truthiness, what counts as a number)
 - Parsing, evaluation and disposal that don't recurse, so deeply nested input needs no extra native stack; nesting depth is bounded by a configurable limit
 - Built-in lists and dictionaries drop, compare and display without recursing, however deeply the values a host builds from them nest
