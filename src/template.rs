@@ -184,8 +184,16 @@ impl Template {
 
     /// Like [`Template::evaluate`], with an explicit coercion policy.
     ///
-    /// A failure is never a parse error. It is located at the subexpression that
-    /// failed, as [`Evaluator::evaluate`] describes, in the template's source.
+    /// The template was parsed already, and evaluating it does not parse it
+    /// again. A failure is located at the subexpression that failed, as
+    /// [`Evaluator::evaluate`] describes, in the template's source.
+    ///
+    /// Host code (an object, a function or the coercions) can return an error
+    /// of any kind, including [`ErrorKind::Parse`](crate::types::error::ErrorKind::Parse)
+    /// if it parsed some source of its own. That error keeps its kind, located
+    /// at the call or member in the template, and if it had a location in the
+    /// host's source, it is kept as the returned error's
+    /// [`cause`](crate::types::error::Error::cause), to show that source.
     pub fn evaluate_with<T: VariableResolver>(&self, resolver: &T, coercions: &dyn Coercions) -> Result<String> {
         self.evaluate_rendered(resolver, coercions, |value| Ok(value.to_string()))
     }

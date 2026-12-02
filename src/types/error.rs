@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Range;
 
 use thiserror::Error as ThisError;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /// What went wrong, with where it went wrong when that is known.
 ///
@@ -313,7 +313,9 @@ impl Location {
 
         // Padded and underlined by display width, so the caret lines up under
         // wide characters. Tabs are kept, however wide the terminal draws them.
-        let pad: String = source[line_start..offset].chars().map(|c| if c == '\t' { "\t".into() } else { " ".repeat(c.width().unwrap_or(0)) }).collect();
+        // Each stretch between tabs is measured whole, so a sequence such as a
+        // joined emoji counts as the one character it is drawn as.
+        let pad = source[line_start..offset].split('\t').map(|stretch| " ".repeat(stretch.width())).collect::<Vec<_>>().join("\t");
         let underlined = source[offset.min(text_end)..end.min(text_end)].width().max(1);
 
         let number = line.to_string();
@@ -383,6 +385,15 @@ mod tests {
     #[test]
     fn tabs_are_kept_in_the_padding() {
         assert_eq!(snippet("\ta + b", 5..6), "1 | \ta + b\n  | \t    ^");
+    }
+
+    #[test]
+    fn a_joined_emoji_pads_as_one_wide_character() {
+        // woman, zero-width joiner, laptop: drawn as one two-cell character
+        let source = "\u{1F469}\u{200D}\u{1F4BB} ${missing}";
+        let offset = source.find("missing").unwrap();
+        assert_eq!(snippet(source, offset..offset + 7), format!("1 | {source}\n  |      ^^^^^^^"));
+        assert_eq!(snippet("\u{1F469}\u{200D}\u{1F4BB}\tx", 12..13), "1 | \u{1F469}\u{200D}\u{1F4BB}\tx\n  |   \t^");
     }
 
     #[test]
