@@ -6,6 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use simple_expressions::evaluator::{VariableResolver, evaluate};
+use simple_expressions::types::coerce::Context;
+use simple_expressions::types::function;
 use simple_expressions::types::object::Object;
 use simple_expressions::types::value::Value;
 
@@ -38,7 +40,7 @@ impl Object for Guard {
 }
 
 /// `on` and `off` are guards, truthy and falsy. `active` is whether no guard
-/// has been dropped yet; `right` and `wrong` are more guards.
+/// has been dropped yet; `right` and `wrong` are more guards. `f` returns 0.
 struct Vars {
     log: Rc<RefCell<Vec<&'static str>>>,
 }
@@ -57,6 +59,7 @@ impl VariableResolver for Vars {
             "right" => Some(self.guard("right", true)),
             "wrong" => Some(self.guard("wrong", false)),
             "active" => Some(Value::from(self.log.borrow().is_empty())),
+            "f" => Some(function::new(Rc::new(|_: &[Value], _: &Context| Ok(Value::from(0i64))))),
             _ => None,
         }
     }
@@ -102,4 +105,16 @@ fn a_failed_evaluation_drops_what_it_held_innermost_first() {
     // a dictionary being built is dropped in its place among the operands
     assert_eq!(dropped_on_error(r#"on && {"k": right, "j": missing}"#), vec!["right", "on"]);
     assert_eq!(dropped_on_error(r#"on && {"k": right, "j": off || missing}"#), vec!["off", "right", "on"]);
+}
+
+#[test]
+fn the_completed_elements_of_a_collection_being_built_are_dropped_first_to_last() {
+    assert_eq!(dropped_on_error("[on, right, missing]"), vec!["on", "right"]);
+    assert_eq!(dropped_on_error("f(on, right, missing)"), vec!["on", "right"]);
+    assert_eq!(dropped_on_error("on ^ right ^ missing"), vec!["on", "right"]);
+    // and after anything inside the element being evaluated
+    assert_eq!(dropped_on_error("[on, right, off || missing]"), vec!["off", "on", "right"]);
+    assert_eq!(dropped_on_error("off || f(on, [right, missing])"), vec!["right", "on", "off"]);
+    // a successful call drops its arguments first to last
+    assert_eq!(run("f(on, right)"), (Value::from(0i64), vec!["on", "right"]));
 }
