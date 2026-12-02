@@ -8,10 +8,11 @@
 //! `equals` or `as_string`, which use whatever stack they use: the guarantee
 //! covers built-in lists and dictionaries only.
 //!
-//! What a host object can observe is kept exactly as it was when each type
-//! did its own work recursively: the order values are dropped in, which
-//! operand receives `equals`, the order of the calls, where a comparison
-//! stops, and whether `as_string` or `display` renders an object.
+//! What a host object can observe is kept as it was when each type did its
+//! own work recursively: which operand receives `equals`, the order of the
+//! calls, where a comparison stops, whether `as_string` or `display` renders
+//! an object, and the order the elements of built-in lists and dictionaries
+//! are dropped in. That order has one limit, described at [`release`].
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -52,6 +53,12 @@ thread_local! {
 /// everything inside an element before the next element. The queue is a stack
 /// whose top is dropped next. Children join it in order, and once the value
 /// that released them is gone, they are reversed so the first is on top.
+///
+/// The limit is a built-in list or dictionary owned by a host object. Its
+/// elements wait in the queue until the host object is gone, so they are
+/// dropped after the host's own `Drop` and its other fields, even those that
+/// come after the list. Dropping them at once would bring back recursion
+/// through host objects.
 pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
     let mut children = children.into_iter().peekable();
     if children.peek().is_none() {
