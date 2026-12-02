@@ -87,3 +87,19 @@ fn the_right_side_of_a_logical_operator_is_dropped_before_the_left() {
     assert_eq!(run("off && right"), (Value::from(false), vec!["off"]));
     assert_eq!(run("on || wrong"), (Value::from(true), vec!["on"]));
 }
+
+/// The guards dropped while `src` evaluates, which must fail.
+fn dropped_on_error(src: &str) -> Vec<&'static str> {
+    let vars = Vars { log: Rc::new(RefCell::new(Vec::new())) };
+    evaluate(src, &vars).unwrap_err();
+    vars.log.borrow().clone()
+}
+
+#[test]
+fn a_failed_evaluation_drops_what_it_held_innermost_first() {
+    assert_eq!(dropped_on_error("on && (right && missing)"), vec!["right", "on"]);
+    assert_eq!(dropped_on_error("off || (wrong || missing)"), vec!["wrong", "off"]);
+    // a dictionary being built is dropped in its place among the operands
+    assert_eq!(dropped_on_error(r#"on && {"k": right, "j": missing}"#), vec!["right", "on"]);
+    assert_eq!(dropped_on_error(r#"on && {"k": right, "j": off || missing}"#), vec!["off", "right", "on"]);
+}

@@ -65,6 +65,36 @@ fn compare_numbers(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// The values an evaluation is holding: operands evaluated so far, and
+/// dictionaries being built.
+#[derive(Default)]
+struct Pending {
+    /// Operands evaluated so far, each on top of those to its left.
+    values: Vec<Value>,
+    /// Dictionaries being built, innermost on top, each with the number of
+    /// values beneath it, which were evaluated before it began. Entries go in
+    /// as soon as they are evaluated, so a value overwritten by a later
+    /// duplicate key is released straight away.
+    dicts: Vec<(usize, BTreeMap<String, Value>)>,
+}
+
+/// When evaluation fails, releases what it held innermost first, as unwinding
+/// a recursive evaluator did: a host object that restores some state when
+/// dropped is undone in the reverse of the order it was set up.
+impl Drop for Pending {
+    fn drop(&mut self) {
+        while let Some((below, dict)) = self.dicts.pop() {
+            while self.values.len() > below {
+                drop(self.values.pop());
+            }
+            drop(dict);
+        }
+        while let Some(value) = self.values.pop() {
+            drop(value);
+        }
+    }
+}
+
 /// A step of [`Evaluator::evaluate`]. Spans are operator tokens in the
 /// expression, where a failing operator is reported.
 #[derive(Clone, Copy)]
@@ -148,12 +178,8 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
     pub fn evaluate(&self, expr: &Expression) -> Result<Value> {
         // What remains to do, last first.
         let mut steps = vec![EvalStep::Eval(expr.root())];
-        // Operands evaluated so far, each on top of those to its left.
-        let mut values: Vec<Value> = Vec::new();
-        // Dictionaries being built, innermost on top. Entries go in as soon as
-        // they are evaluated, so a value overwritten by a later duplicate key
-        // is released straight away.
-        let mut dicts: Vec<BTreeMap<String, Value>> = Vec::new();
+        let mut pending = Pending::default();
+        let Pending { values, dicts } = &mut pending;
 
         while let Some(step) = steps.pop() {
             match step {
@@ -166,7 +192,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                         steps.extend(items.iter().rev().map(|&item| EvalStep::Eval(item)));
                     }
                     NodeKind::Dict(pairs) => {
-                        dicts.push(BTreeMap::new());
+                        dicts.push((values.len(), BTreeMap::new()));
                         steps.push(EvalStep::FinishDict);
                         for &(key, value) in pairs.iter().rev() {
                             steps.extend([EvalStep::InsertEntry(key), EvalStep::Eval(value), EvalStep::Eval(key)]);
@@ -191,19 +217,19 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                 },
                 EvalStep::Apply(id) => {
                     let node = expr.node(id);
-                    let value = self.apply(&node.kind, &mut values).map_err(expr.locate(&node.span))?;
+                    let value = self.apply(&node.kind, values).map_err(expr.locate(&node.span))?;
                     values.push(value);
                 }
                 EvalStep::InsertEntry(key_id) => {
-                    let value = pop(&mut values);
-                    let Value::Primitive(Primitive::Str(key)) = pop(&mut values) else {
+                    let value = pop(values);
+                    let Value::Primitive(Primitive::Str(key)) = pop(values) else {
                         let error = Error::from(ErrorKind::TypeMismatch("dict key must be a string".into()));
                         return Err(error.located(expr.source(), expr.node(key_id).span.clone()));
                     };
                     // duplicates allowed: last wins
-                    dicts.last_mut().expect("a dictionary being built").insert(key, value);
+                    dicts.last_mut().expect("a dictionary being built").1.insert(key, value);
                 }
-                EvalStep::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built"))),
+                EvalStep::FinishDict => values.push(dict::new(dicts.pop().expect("a dictionary being built").1)),
                 EvalStep::Binary(id, i) => {
                     let NodeKind::Binary { rest, .. } = &expr.node(id).kind else {
                         unreachable!("EvalStep::Binary names a binary node");
@@ -217,7 +243,7 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                             steps.push(EvalStep::Binary(id, i + 1));
                             // `true || ...` and `false && ...` are settled by the left
                             if left == (*op == BinaryOp::Or) {
-                                drop(pop(&mut values));
+                                drop(pop(values));
                                 values.push(Value::from(left));
                             } else {
                                 // the left operand stays beneath the right until
@@ -229,28 +255,28 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     }
                 }
                 EvalStep::ApplyBinary(op, op_span) => {
-                    let right = pop(&mut values);
-                    let left = pop(&mut values);
+                    let right = pop(values);
+                    let left = pop(values);
                     values.push(self.apply_binary(op, left, right).map_err(expr.locate(op_span))?);
                 }
                 EvalStep::ToBool(op_span) => {
-                    let right = pop(&mut values);
+                    let right = pop(values);
                     let value = self.context.to_bool(&right).map_err(expr.locate(op_span))?;
                     // dropped as when each side was a local: the right, then the left
                     drop(right);
-                    drop(pop(&mut values));
+                    drop(pop(values));
                     values.push(Value::from(value));
                 }
                 EvalStep::ApplyPower(op_span) => {
-                    let exponent = pop(&mut values);
-                    let base = pop(&mut values);
+                    let exponent = pop(values);
+                    let base = pop(values);
                     values.push(self.power(base, exponent).map_err(expr.locate(op_span))?);
                 }
             }
         }
 
         debug_assert_eq!(values.len(), 1, "evaluation leaves exactly the result");
-        Ok(pop(&mut values))
+        Ok(pop(values))
     }
 
     /// Applies the operation `kind` to its operands, which are on top of
