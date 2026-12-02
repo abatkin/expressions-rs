@@ -479,3 +479,46 @@ fn a_host_object_whose_as_any_returns_a_list_keeps_its_own_equals_and_as_string(
     assert_eq!(list::new(vec![wrapped.clone()]).to_string(), "[wrapped]");
     assert_eq!(format!("{:?}", list::new(vec![wrapped])), "[wrapped]");
 }
+
+/// Logs its id when dropped, then drops what it holds.
+struct Logged {
+    id: u32,
+    log: Rc<RefCell<Vec<u32>>>,
+    _held: Vec<Value>,
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.id);
+    }
+}
+
+impl Object for Logged {
+    fn type_name(&self) -> &'static str {
+        "logged"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[test]
+fn values_drop_in_the_same_order_as_before() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let logged = |id, held| Value::Object(Rc::new(Logged { id, log: log.clone(), _held: held }));
+
+    // each list's elements first to last, and all of an element before the next
+    let value = list::new(vec![
+        logged(1, vec![]),
+        list::new(vec![logged(2, vec![]), logged(3, vec![])]),
+        dict::new(BTreeMap::from([("a".to_string(), logged(4, vec![])), ("b".to_string(), list::new(vec![logged(5, vec![])]))])),
+        // a host object, then what it holds, in order
+        logged(6, vec![list::new(vec![logged(7, vec![]), logged(8, vec![])]), list::new(vec![logged(9, vec![])])]),
+        logged(10, vec![]),
+    ]);
+    drop(value);
+    assert_eq!(*log.borrow(), (1..=10).collect::<Vec<_>>());
+}

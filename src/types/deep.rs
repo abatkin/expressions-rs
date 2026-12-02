@@ -9,9 +9,9 @@
 //! covers built-in lists and dictionaries only.
 //!
 //! What a host object can observe is kept exactly as it was when each type
-//! did its own work recursively: which operand receives `equals`, the order of
-//! the calls, where a comparison stops, and whether `as_string` or `display`
-//! renders an object.
+//! did its own work recursively: the order values are dropped in, which
+//! operand receives `equals`, the order of the calls, where a comparison
+//! stops, and whether `as_string` or `display` renders an object.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -46,6 +46,12 @@ thread_local! {
 /// the loop, dropping values off the queue until it is empty. A list or
 /// dictionary freed along the way queues its own children rather than dropping
 /// them, so however deeply values nest, the native stack does not grow.
+///
+/// Values are dropped in the order recursive drops would use, which host
+/// objects' destructors can observe: each list's elements first to last, and
+/// everything inside an element before the next element. The queue is a stack
+/// whose top is dropped next. Children join it in order, and once the value
+/// that released them is gone, they are reversed so the first is on top.
 pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
     let mut children = children.into_iter().peekable();
     if children.peek().is_none() {
@@ -64,7 +70,9 @@ pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
                 false
             }
             None => {
-                *pending = Some(children.collect());
+                let mut queue: Vec<Value> = children.collect();
+                queue.reverse();
+                *pending = Some(queue);
                 true
             }
         }
@@ -87,8 +95,14 @@ pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
     let _loop = Loop;
     // The queue's borrow ends before the value is dropped, since dropping it
     // may add to the queue.
-    while let Some(value) = PENDING.try_with(|pending| pending.borrow_mut().as_mut().and_then(Vec::pop)).ok().flatten() {
+    while let Some((value, len)) = PENDING.try_with(|pending| pending.borrow_mut().as_mut().and_then(|queue| queue.pop().map(|value| (value, queue.len())))).ok().flatten() {
         drop(value);
+        // what dropping it released, put first on top
+        let _ = PENDING.try_with(|pending| {
+            if let Some(queue) = pending.borrow_mut().as_mut() {
+                queue[len..].reverse();
+            }
+        });
     }
 }
 
