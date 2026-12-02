@@ -54,11 +54,14 @@ thread_local! {
 /// whose top is dropped next. Children join it in order, and once the value
 /// that released them is gone, they are reversed so the first is on top.
 ///
-/// The limit is a built-in list or dictionary owned by a host object. Its
-/// elements wait in the queue until the host object is gone, so they are
-/// dropped after the host's own `Drop` and its other fields, even those that
-/// come after the list. Dropping them at once would bring back recursion
-/// through host objects.
+/// The limit is a built-in list or dictionary owned by a host object that is
+/// itself dropped while a loop is running, as an element of another built-in
+/// list or dictionary. The inner list's elements wait in the queue until the
+/// host object is gone, so they are dropped after the host's own `Drop` and
+/// its other fields, even those that come after the list. Dropping them at
+/// once would bring back recursion through host objects. A host object
+/// dropped outside any loop starts one for each list it releases, which
+/// finishes before its next field is dropped.
 pub(crate) fn release(children: impl IntoIterator<Item = Value>) {
     let mut children = children.into_iter().peekable();
     if children.peek().is_none() {
