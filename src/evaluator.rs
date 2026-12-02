@@ -86,8 +86,9 @@ enum EvalStep<'e> {
     FinishDict,
     /// Apply the operator to the two values on top of the value stack.
     ApplyBinary(BinaryOp, &'e Range<usize>),
-    /// Replace the value on top of the value stack with its truth value: the
-    /// right side of an `&&` or `||`.
+    /// Replace the two values on top of the value stack, the left and right
+    /// sides of an `&&` or `||`, with the truth value of the right. The left
+    /// stays alive until then, as a host object may depend on it.
     ToBool(&'e Range<usize>),
     /// Replace the two values on top of the value stack with the one beneath
     /// raised to the power of the one on top.
@@ -211,12 +212,16 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     let Some((op, op_span, right)) = rest.get(i) else { continue };
                     match op {
                         BinaryOp::Or | BinaryOp::And => {
-                            let left = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
+                            let left = values.last().expect("the left operand");
+                            let left = self.context.to_bool(left).map_err(expr.locate(op_span))?;
                             steps.push(EvalStep::Binary(id, i + 1));
                             // `true || ...` and `false && ...` are settled by the left
                             if left == (*op == BinaryOp::Or) {
+                                drop(pop(&mut values));
                                 values.push(Value::from(left));
                             } else {
+                                // the left operand stays beneath the right until
+                                // `ToBool`, so it outlives the right side's evaluation
                                 steps.extend([EvalStep::ToBool(op_span), EvalStep::Eval(*right)]);
                             }
                         }
@@ -229,7 +234,11 @@ impl<'a, R: VariableResolver> Evaluator<'a, R> {
                     values.push(self.apply_binary(op, left, right).map_err(expr.locate(op_span))?);
                 }
                 EvalStep::ToBool(op_span) => {
-                    let value = self.context.to_bool(&pop(&mut values)).map_err(expr.locate(op_span))?;
+                    let right = pop(&mut values);
+                    let value = self.context.to_bool(&right).map_err(expr.locate(op_span))?;
+                    // dropped as when each side was a local: the right, then the left
+                    drop(right);
+                    drop(pop(&mut values));
                     values.push(Value::from(value));
                 }
                 EvalStep::ApplyPower(op_span) => {
