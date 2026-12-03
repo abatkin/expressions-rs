@@ -1,5 +1,5 @@
 use crate::types::coerce::Context;
-use crate::types::error::{Error, Result};
+use crate::types::error::{ErrorKind, Result};
 use crate::types::object::Object;
 use crate::types::value::Value;
 use std::any::Any;
@@ -46,7 +46,7 @@ where
 {
     new(Rc::new(move |args: &[Value], cx: &Context| {
         if !args.is_empty() {
-            return Err(Error::EvaluationFailed("expected 0 args".into()));
+            return Err(ErrorKind::Custom("expected 0 args".into()).into());
         }
         f(cx)
     }))
@@ -59,7 +59,7 @@ where
 {
     new(Rc::new(move |args: &[Value], cx: &Context| {
         if args.len() != 1 {
-            return Err(Error::EvaluationFailed("expected 1 arg".into()));
+            return Err(ErrorKind::Custom("expected 1 arg".into()).into());
         }
         f(&args[0], cx)
     }))

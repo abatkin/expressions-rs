@@ -1,4 +1,4 @@
-use crate::types::error::{Error, Result};
+use crate::types::error::{Error, ErrorKind, Result};
 use crate::types::primitive::Primitive;
 use crate::types::value::Value;
 
@@ -69,7 +69,7 @@ impl From<Number> for Value {
 }
 
 fn not_coercible(v: &Value, target: &'static str) -> Error {
-    Error::NotCoercible { type_name: v.type_name().into(), target }
+    ErrorKind::NotCoercible { type_name: v.type_name().into(), target }.into()
 }
 
 /// The default policy, matching the language's built-in behavior.
