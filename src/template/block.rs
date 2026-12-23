@@ -87,7 +87,38 @@ impl<T> Scopes<'_, T> {
 struct Scoped<'a, R> {
     host: &'a R,
     scopes: Scopes<'a, Value>,
+    loops: Vec<Cursor>,
 }
+
+impl<'a, R> Scoped<'a, R> {
+    fn begin_loop(&mut self, names: &'a [String], source: Value) -> Result<()> {
+        self.loops.push(Cursor::new(source, names.len())?);
+        self.scopes.0.push((names, Vec::new()));
+        Ok(())
+    }
+
+    fn advance(&mut self) -> bool {
+        let (names, values) = self.scopes.0.last_mut().unwrap();
+        self.loops.last_mut().unwrap().advance(values, names.len())
+    }
+
+    fn end_loop(&mut self) {
+        // Release the bindings before the collection that owns the items.
+        self.scopes.0.pop();
+        self.loops.pop();
+    }
+}
+
+impl<R> Drop for Scoped<'_, R> {
+    fn drop(&mut self) {
+        // On early return, unwind just as if we had reached each endfor.
+        // A host object's destructor can observe whether outer items live on.
+        while !self.loops.is_empty() {
+            self.end_loop();
+        }
+    }
+}
+
 impl<R: VariableResolver> VariableResolver for Scoped<'_, R> {
     fn resolve(&self, name: &str) -> Option<Value> {
         self.scopes.get(name).cloned().or_else(|| self.host.resolve(name))
@@ -194,10 +225,14 @@ impl BlockTemplate {
         self.evaluate_rendered(resolver, coercions, |v| Ok(v.to_string()))
     }
     /// Render each executed interpolation once per visit. Errors identify the
-    /// source span, without an iteration number.
+    /// source span, without an iteration number. On failure, active loops
+    /// release their bindings and then their collections, innermost first.
     pub fn evaluate_rendered<R: VariableResolver>(&self, resolver: &R, coercions: &dyn Coercions, mut render: impl FnMut(&Value) -> Result<String>) -> Result<String> {
-        let mut vars = Scoped { host: resolver, scopes: Scopes(Vec::new()) };
-        let mut loops = Vec::new();
+        let mut vars = Scoped {
+            host: resolver,
+            scopes: Scopes(Vec::new()),
+            loops: Vec::new(),
+        };
         let mut iterations = 0;
         let mut out = String::new();
         let mut append = |text: &str, span: &Range<usize>| -> Result<()> {
@@ -233,18 +268,16 @@ impl BlockTemplate {
                     let Op::For { names, expr, end } = &self.code[start] else { unreachable!() };
                     if pc == start {
                         let source = expr.evaluate_with(&vars, coercions)?;
-                        loops.push(Cursor::new(source, names.len()).map_err(|e| e.located(&self.source, expr.span()))?);
-                        vars.scopes.0.push((names, Vec::new()));
+                        vars.begin_loop(names, source).map_err(|e| e.located(&self.source, expr.span()))?;
                     }
-                    if loops.last_mut().unwrap().advance(&mut vars.scopes.0.last_mut().unwrap().1, names.len()) {
+                    if vars.advance() {
                         if self.limits.max_iterations == Some(iterations) {
                             return Err(Error::from(ErrorKind::LimitExceeded("iteration")).located(&self.source, expr.span()));
                         }
                         iterations += 1;
                         next = start + 1;
                     } else {
-                        loops.pop();
-                        vars.scopes.0.pop();
+                        vars.end_loop();
                         next = *end;
                     }
                 }

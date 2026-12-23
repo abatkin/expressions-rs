@@ -242,3 +242,44 @@ fn loop_bindings_end_at_endfor() {
     assert_eq!(t.references().map(|r| r.root()).collect::<Vec<_>>(), ["loop", "x"]);
     assert_eq!(t.evaluate(&Vars).unwrap(), "01${literal}outer");
 }
+
+#[test]
+fn failed_render_drops_inner_loop_before_outer_loop() {
+    use simple_expressions::types::object::Object;
+    use std::{any::Any, rc::Rc};
+
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+    struct Item(&'static str, Log);
+    impl Object for Item {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    impl Drop for Item {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    struct Vars(Log);
+    impl VariableResolver for Vars {
+        fn resolve(&self, name: &str) -> Option<Value> {
+            let item = |label| Value::Object(Rc::new(Item(label, self.0.clone())));
+            match name {
+                "outer" => Some(list::new(vec![item("outer")])),
+                // Only the cursor holds the second item when rendering fails.
+                "inner" => Some(list::new(vec![item("inner"), item("unvisited")])),
+                _ => None,
+            }
+        }
+    }
+
+    let vars = Vars(Log::default());
+    let t = BlockTemplate::parse("{% for a in outer %}{% for b in inner %}${missing}{% endfor %}{% endfor %}").unwrap();
+    let err = t.evaluate(&vars).unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::ResolveFailed(name) if name == "missing"));
+    assert_eq!(*vars.0.borrow(), ["inner", "unvisited", "outer"]);
+}
