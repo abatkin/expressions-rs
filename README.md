@@ -16,6 +16,21 @@ A small expression language for Rust programs: variables, function calls, simple
 
 The language reference and full API are in the [crate documentation](https://docs.rs/simple-expressions).
 
+## Command line
+
+The [se-render](se-render/README.md) workspace member renders block templates
+from stdin or a file. Install it from this checkout with
+`cargo install --path se-render`, or run it directly with Cargo.
+
+```sh
+printf '%s\n' 'Hello ${name}!' | cargo run -q -p se-render -- --var name=Ada
+# Hello Ada!
+```
+
+Use `--expr` for typed values, `--var-file` for data and `--expr-file` for
+computed values. The CLI supports JSON, YAML, TOML and Java properties files.
+Its dependencies are separate from the library.
+
 ## Usage
 
 Implement `VariableResolver` to supply variables, then parse and evaluate:
