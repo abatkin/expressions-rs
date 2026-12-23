@@ -125,14 +125,8 @@ fn expand_merge<E: Error>(entries: &mut Mapping) -> Result<(), E> {
     for source in sources {
         let Node::Mapping(items) = source else { return Err(E::custom("expected a mapping in YAML merge")) };
         for (key, value) in items {
-            if entries.contains_key(&key) || inherited.contains_key(&key) {
-                // String keys no longer carry quoting information. Don't silently
-                // discard a numeric or boolean key that may have been quoted.
-                if key.parse::<yaml_serde::Number>().is_ok() || key.eq_ignore_ascii_case("true") || key.eq_ignore_ascii_case("false") {
-                    return Err(E::custom(format!("duplicate ambiguous YAML key {key:?} in merge")));
-                }
-            } else {
-                inherited.insert(key, value);
+            if !entries.contains_key(&key) {
+                inherited.entry(key).or_insert(value);
             }
         }
     }

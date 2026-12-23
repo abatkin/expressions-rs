@@ -67,8 +67,8 @@ Java Unicode escapes support UTF-16 surrogate pairs such as `\uD83D\uDE00`.
 A leading UTF-8 byte order mark is ignored in properties and YAML files.
 
 YAML keys keep their spelling at every level. For example, `3.1` and `3.10`
-are distinct keys, and `1.0` is available as `vars["1.0"]`. Keys that
-collide after conversion, such as `404` and `"404"`, cause an error.
+are distinct keys, and `1.0` is available as `vars["1.0"]`. Defining both
+`404` and `"404"` directly in the same mapping is a duplicate key error.
 
 Quote numeric IDs to keep every digit. The renderer accepts signed 64-bit
 integers. When an unquoted decimal exceeds the 128-bit integer range,
@@ -78,9 +78,10 @@ Zero-padded decimals such as `007` stay strings.
 A YAML `<<` key with a mapping or list of mappings inserts inherited keys
 at that position, even when the key is quoted. Explicit keys keep their
 own positions and take precedence over inherited keys. Earlier mappings
-in a list take precedence over later ones. Repeated numeric or boolean
-keys in a merge are rejected because the loader cannot distinguish
-quoted and unquoted spellings. The parser limits nesting to 128 levels,
+in a list take precedence over later ones. Merges compare keys as text,
+so `"404"` can override an inherited `404`.
+
+The parser limits YAML nesting to 128 levels,
 including alias targets, and rejects excessive alias repetition.
 
 Access a key such as `app.name` through `vars["app.name"]`. The special

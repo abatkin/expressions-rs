@@ -254,12 +254,24 @@ fn yaml_scalar_keys_are_accessible_as_text() {
 }
 
 #[test]
-fn yaml_duplicate_keys_after_conversion_are_errors() {
+fn yaml_merges_use_text_keys_for_overrides_and_source_precedence() {
+    let data = r#"
+base: &base {404: Not Found, 500: Oops}
+prod: {<<: *base, 404: Nope}
+dev: &dev {<<: *base, "404": Missing, true: enabled}
+test: &test {<<: *base, "true": disabled}
+combined: {<<: [*dev, *test]}
+"#;
+    let template = r#"${prod["404"]} ${prod["500"]} ${combined["404"]} ${combined["500"]} ${combined["true"]}"#;
+    success(render_file("merge.yml", data, template), "Nope Oops Missing Oops enabled");
+}
+
+#[test]
+fn yaml_duplicate_text_keys_in_one_mapping_are_errors() {
     for (data, key) in [
         (r#"{404: missing, "404": hidden}"#, "404"),
         (r#"nested: [{"true": enabled, true: hidden}]"#, "true"),
-        (r#"codes: {<<: {404: missing}, "404": hidden}"#, "404"),
-        (r#"flags: {<<: [{true: enabled}, {"true": disabled}]}"#, "true"),
+        (r#"codes: {<<: {500: oops}, 404: missing, "404": hidden}"#, "404"),
     ] {
         let output = render_file("duplicate.yml", data, "");
         let message = String::from_utf8_lossy(&output.stderr);
