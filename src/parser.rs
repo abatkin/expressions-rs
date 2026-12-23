@@ -66,27 +66,50 @@ pub fn parse_expression(input: &str) -> Result<Expression> {
 
 /// As [`parse_expression`], with the given limits.
 pub fn parse_expression_with(input: &str, options: &ParseOptions) -> Result<Expression> {
-    parse_internal(&Arc::from(input), 0, Rule::Program, options).map(|r| r.0)
+    parse_internal(&Arc::from(input), 0, ExprMode::Standalone, options).map(|r| r.0)
 }
 
-/// What [`parse_internal`] parses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rule {
-    /// One expression, then the end of the source.
-    Program,
-    /// The inside of a `${...}`: one expression, then the `}` that closes it. A
-    /// comment in it also ends at a `}`, so it cannot swallow the delimiter.
-    DelimitedExpr,
+/// How an expression ends in its surrounding source.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExprMode {
+    Standalone,
+    /// The expression inside `${...}`.
+    Interpolation,
+}
+
+impl ExprMode {
+    /// The lexer stops before the delimiter so the parser can consume it.
+    fn ends_comment(self, source: &[u8], pos: usize) -> bool {
+        let rest = &source[pos..];
+        let line_end = rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
+        match self {
+            Self::Standalone => line_end,
+            Self::Interpolation => line_end || rest.starts_with(b"}"),
+        }
+    }
+
+    fn root_end(self) -> Tok {
+        match self {
+            Self::Standalone => Tok::End,
+            Self::Interpolation => Tok::RBrace,
+        }
+    }
+
+    fn expected_after_root(self) -> &'static str {
+        match self {
+            Self::Standalone => "an operator or the end of the expression",
+            Self::Interpolation => "an operator or '}'",
+        }
+    }
 }
 
 /// Parses the expression starting at byte `offset` of `source`. Returns it with
-/// how far past `offset` the parse consumed (for [`Rule::DelimitedExpr`],
+/// how far past `offset` the parse consumed (for [`ExprMode::Interpolation`],
 /// through the closing `}`). Its spans, and the positions of any error, are
 /// offsets into the whole of `source`, which it shares.
-pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, options: &ParseOptions) -> Result<(Expression, usize)> {
-    let delimited = rule == Rule::DelimitedExpr;
+pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, mode: ExprMode, options: &ParseOptions) -> Result<(Expression, usize)> {
     let mut parser = Parser {
-        lexer: Lexer::new(source, offset, delimited),
+        lexer: Lexer::new(source, offset, mode),
         max_depth: options.max_depth,
         nodes: Vec::new(),
         frames: Vec::new(),
@@ -216,12 +239,8 @@ impl Parser<'_> {
     /// After the root expression: the end of the source, or the `}` closing an
     /// interpolation.
     fn finish(&mut self) -> Result<usize> {
-        let token = self.lexer.next()?;
-        match (self.lexer.delimited(), token.tok) {
-            (false, Tok::End) | (true, Tok::RBrace) => Ok(token.end),
-            (false, _) => Err(self.expected("an operator or the end of the expression", token)),
-            (true, _) => Err(self.expected("an operator or '}'", token)),
-        }
+        let mode = self.lexer.mode;
+        Ok(self.expect(mode.root_end(), mode.expected_after_root())?.end)
     }
 
     /// Fails, at `at`, if something `depth` levels deep would exceed the limit.
@@ -571,7 +590,7 @@ mod tests {
     #[test]
     fn test_interpolated_expr() {
         let input: Arc<str> = Arc::from("ab${123}x");
-        let (expr, idx) = parse_internal(&input, 4, Rule::DelimitedExpr, &ParseOptions::default()).unwrap();
+        let (expr, idx) = parse_internal(&input, 4, ExprMode::Interpolation, &ParseOptions::default()).unwrap();
         assert_eq!(structure(&expr), "123");
         assert_eq!(idx, 4);
         // positions are in the whole input, which the expression shares
