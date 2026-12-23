@@ -47,6 +47,8 @@
 //!
 //! **Templates.** Each `${expr}` is replaced by the value of `expr`; `$${` is a
 //! literal `${`, and any other `$` is literal text.
+//! Use [`template::BlockTemplate`] to opt into conditional blocks, loops
+//! and comments. In directives, `//` stops at the line ending or `%}`.
 //!
 //! **Nesting** is limited to [`parser::DEFAULT_MAX_DEPTH`] levels, changeable with
 //! [`parser::ParseOptions`].
