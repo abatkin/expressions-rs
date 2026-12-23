@@ -66,13 +66,17 @@ for Java-style key/value pairs with comments, continuations and escapes.
 Java Unicode escapes support UTF-16 surrogate pairs such as `\uD83D\uDE00`.
 A leading UTF-8 byte order mark is ignored in properties files.
 
-The YAML loader converts numeric and boolean keys to text at every level. Keys that
+YAML keys keep their spelling at every level. For example, `3.1` and `3.10`
+are distinct keys, and `1.0` is available as `vars["1.0"]`. Keys that
 collide after conversion, such as `404` and `"404"`, cause an error.
 Quote long numeric IDs to keep them as strings. Plain integers must fit in
 a signed 64-bit value. Zero-padded decimal IDs such as `007` stay strings.
 YAML merges (`<<`) insert inherited keys at the merge position. Explicit
 keys take precedence and keep their own position. In a sequence of merge
-sources, earlier mappings take precedence.
+sources, earlier mappings take precedence. The YAML loader permits up to
+128 nested collections, counting the full depth of each alias target,
+and up to 100,000 nodes across alias expansions.
+
 Access a key such as `app.name` through `vars["app.name"]`. The special
 name `vars` exposes all input bindings, including `vars["vars"]` if defined.
 

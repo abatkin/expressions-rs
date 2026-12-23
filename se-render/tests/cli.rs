@@ -303,3 +303,57 @@ fn yaml_rejects_multiple_documents_and_excessive_nesting() {
         assert!(message.contains(problem), "{message}");
     }
 }
+
+#[test]
+fn yaml_multiline_flow_collections_and_strings() {
+    let data = r#"ports: [
+  "80",
+  "443"
+]
+jobs: [
+  {name: test}
+]
+quoted: "first
+second"
+plain: [first
+second]
+"#;
+    let template = r#"${ports.join(",")} ${jobs[0]["name"]} ${quoted} ${plain[0]}"#;
+    success(render_file("layout.yml", data, template), "80,443 test first second first second");
+}
+
+#[test]
+fn yaml_alias_depth_is_checked_before_expansion() {
+    let mut data = format!("a0: &a0 {}1{}\n", "[".repeat(120), "]".repeat(120));
+    for i in 1..38 {
+        data.push_str(&format!("a{i}: &a{i} {}*a{}{}\n", "[".repeat(120), i - 1, "]".repeat(120)));
+    }
+    let output = render_file("deep.yml", &data, "");
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nesting"));
+}
+
+#[test]
+fn yaml_keys_keep_their_scalar_spelling() {
+    let data = "1.0: old\n2.0: new\nversions: {3.1: a, 3.10: b}\n";
+    let template = r#"${vars["1.0"]} ${vars["2.0"]} ${versions["3.1"]} ${versions["3.10"]}"#;
+    success(render_file("versions.yml", data, template), "old new a b");
+}
+
+#[test]
+fn yaml_accepts_aliases_at_the_depth_limit_and_rejects_recursive_aliases() {
+    let data = format!("a: &a {}1{}\nb: {}*a{}", "[".repeat(120), "]".repeat(120), "[".repeat(7), "]".repeat(7));
+    success(render_file("boundary.yml", &data, "${b.length}"), "1");
+    let output = render_file("cycle.yml", "x: &x [*x]", "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("recursive YAML alias"));
+}
+
+#[test]
+fn yaml_quoted_and_tagged_scalars_keep_their_types() {
+    let data = "text: !!str 42\ncount: !!int '42'\nport: !!float 42\noptions: {'<<': literal}\n";
+    let template = r#"${text == "42"} ${count == 42} ${port == 42.0} ${options["<<"]}"#;
+    success(render_file("typed.yaml", data, template), "true true true literal");
+    let output = render_file("bad.yml", "n: !!int 1.5", "");
+    assert_eq!(output.status.code(), Some(1));
+}
