@@ -1,7 +1,11 @@
+use crate::types::deep;
+use crate::types::dict::DictObject;
 use crate::types::error::{Error, ErrorKind, Result};
+use crate::types::list::ListObject;
 pub(crate) use crate::types::object::Object;
 use crate::types::primitive::Primitive;
 use crate::types::string_members::get_string_member;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
 use std::rc::Rc;
@@ -40,6 +44,50 @@ impl Value {
             .into()),
         }
     }
+
+    /// The elements, if this is a list.
+    ///
+    /// A host object counts as a list if its [`Object::as_any`] returns a
+    /// [`ListObject`]. (A `{% for %}` loop in a
+    /// [`BlockTemplate`](crate::template::BlockTemplate) is stricter, and takes
+    /// only built-in lists and dictionaries themselves.)
+    ///
+    /// ```
+    /// use simple_expressions::evaluator::{VariableResolver, evaluate};
+    /// use simple_expressions::types::value::Value;
+    ///
+    /// struct NoVars;
+    /// impl VariableResolver for NoVars {
+    ///     fn resolve(&self, _: &str) -> Option<Value> {
+    ///         None
+    ///     }
+    /// }
+    ///
+    /// let value = evaluate("[1, 'a']", &NoVars).unwrap();
+    /// assert_eq!(value.as_list().unwrap(), [Value::from(1i64), Value::from("a")]);
+    /// assert!(value.as_dict().is_none());
+    /// ```
+    pub fn as_list(&self) -> Option<&[Value]> {
+        deep::as_object::<ListObject>(self).map(ListObject::items)
+    }
+
+    /// The entries, sorted by key, if this is a dictionary.
+    ///
+    /// A host object counts as a dictionary if its [`Object::as_any`] returns a
+    /// [`DictObject`], as for [`Value::as_list`].
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use simple_expressions::types::dict;
+    /// use simple_expressions::types::value::Value;
+    ///
+    /// let value = dict::new(BTreeMap::from([("port".to_string(), Value::from(80i64))]));
+    /// assert_eq!(value.as_dict().unwrap()["port"], Value::from(80i64));
+    /// assert!(value.as_list().is_none());
+    /// ```
+    pub fn as_dict(&self) -> Option<&BTreeMap<String, Value>> {
+        deep::as_object::<DictObject>(self).map(DictObject::entries)
+    }
 }
 
 impl Display for Primitive {
@@ -69,7 +117,7 @@ impl Debug for Value {
 /// only a small, fixed amount of native stack however deeply they nest.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        crate::types::deep::equal(self, other)
+        deep::equal(self, other)
     }
 }
 
