@@ -1,5 +1,7 @@
 //! Strings with `${...}` expressions in them, parsed once and evaluated later.
 
+mod block;
+pub use block::{BlockTemplate, EvalLimits};
 use std::ops::Range;
 use std::sync::Arc;
 

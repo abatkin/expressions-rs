@@ -95,3 +95,66 @@ x > 2 && !done       // comparison and logic
 user.name.length     // members, indexing and calls chain
 items.join(", ")     // built-in members on strings, lists and dicts
 ```
+
+## Block templates
+
+Use `template::BlockTemplate` for text with conditionals and loops. Existing
+`Template` and `Segment` callers keep their original behavior, including literal
+`{% ... %}` and `{# ... #}` text. Run `cargo run --example block_template` to
+see how to inspect a template before rendering and reuse a typed list.
+
+```text
+{% if work %}
+profile = work
+{% elif personal %}
+profile = personal
+{% else %}
+profile = default
+{% endif %}
+{% for i, model in models %}
+${i} = ${model}
+{% endfor %}
+```
+
+All branches are parsed. Predicates run in order up to the first match, and
+only the chosen body runs. Standard coercions treat zero as false and other
+numbers as true. Only the strings `"true"` and `"false"` work as predicates.
+Use `name != ""` to test for a nonempty string. Define flags in the host,
+since reading an undefined variable fails. `evaluate_with` applies your own
+coercions to both expressions and predicates.
+
+Each loop evaluates its source once before binding any names. Lists yield
+items in order with `for item in items`, or a zero-based index and item with
+`for i, item in items`. Dictionaries require two names for key and value in
+sorted key order, even when empty. Use `dict.keys()` or `dict.values()` for a
+single name. Strings and host objects cannot be iterated. Names must be
+distinct identifiers other than `true` and `false`. They shadow outer bindings
+only inside the loop. There is no implicit `loop` variable.
+
+Blocks can nest or appear inline. A single directive or comment surrounded
+only by spaces and tabs on its line removes that whole line, including its
+LF or CRLF. For multiline tags this applies from the opening line through
+the closing line. Everything else preserves whitespace, including lines with
+multiple tags, interpolation-only lines and a missing final newline.
+
+- `{# ... #}` skips through the first `#}`, even across lines.
+- `$${`, `{%%` and `{##` emit literal `${`, `{%` and `{#`. The leftmost opener
+  wins and an escape consumes the entire opener.
+- Expressions use the usual grammar. In directives, `//` ends at a newline
+  or `%}`. A quoted `"%}"` does not close the directive.
+
+`references()` lists free reads and `calls()` lists call sites across all
+branches in source order. Byte spans refer to the original template.
+Errors inside a loop identify the source location without an item number.
+
+`ParseOptions::with_max_block_depth` sets a separate limit of 256 by default.
+Each `if` and `for` counts once. Use `BlockTemplate::with_limits` with
+`EvalLimits::default().with_max_iterations(1000).with_max_output_bytes(65536)`
+to bound a render. Both budgets default to unlimited and span all nested
+loops. Even an empty body costs one iteration per item. Literal and
+interpolated bytes count before appending. Each interpolation is rendered
+in full first, so the byte budget does not bound temporary allocations.
+
+The host handles file I/O and any application-specific escaping through
+`evaluate_rendered`. Rendered values are never parsed again as template text.
+Use `Evaluator::evaluate` for standalone typed expressions.

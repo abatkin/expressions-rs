@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 Block templates
+
+- Added opt-in `template::BlockTemplate` with conditionals, scoped loops, comments, static inspection and located errors. Inline `Template` syntax is unchanged.
+- Added an independent block depth limit to `ParseOptions` and optional iteration and output budgets in `template::EvalLimits`.
+
 ## 0.7.0 Non-recursive parser and evaluator, located errors, references
 
 ### Behavior changes
