@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use super::ExprMode;
 use crate::types::error::{Error, ErrorKind, Result};
 use crate::types::primitive::Primitive;
 
@@ -25,6 +26,7 @@ pub(super) enum Tok {
     Star,
     Slash,
     Percent,
+    BlockEnd,
     Caret,
     EqEq,
     NotEq,
@@ -81,25 +83,19 @@ pub(super) struct Lexer<'a> {
     /// The whole source; positions are offsets into it.
     src: &'a str,
     pos: usize,
-    /// Inside `${...}`, where a comment also ends at `}`.
-    delimited: bool,
+    pub(super) mode: ExprMode,
     peeked: Option<Token>,
 }
 
 impl<'a> Lexer<'a> {
-    /// Reads `src` from byte `pos`. `delimited` is for the inside of a `${...}`.
-    pub(super) fn new(src: &'a str, pos: usize, delimited: bool) -> Self {
-        Lexer { src, pos, delimited, peeked: None }
+    /// Reads `src` from byte `pos`.
+    pub(super) fn new(src: &'a str, pos: usize, mode: ExprMode) -> Self {
+        Lexer { src, pos, mode, peeked: None }
     }
 
     /// The whole source, which token positions are offsets into.
     pub(super) fn source(&self) -> &'a str {
         self.src
-    }
-
-    /// Whether this is the inside of a `${...}`.
-    pub(super) fn delimited(&self) -> bool {
-        self.delimited
     }
 
     /// The next token, without consuming it.
@@ -157,11 +153,7 @@ impl<'a> Lexer<'a> {
                 Some(b'/') if b.get(self.pos + 1) == Some(&b'/') => {
                     self.pos += 2;
                     // Stops only at ASCII bytes or the end, so always on a character boundary.
-                    while let Some(&c) = b.get(self.pos) {
-                        let line_break = c == b'\n' || (c == b'\r' && b.get(self.pos + 1) == Some(&b'\n'));
-                        if line_break || (self.delimited && c == b'}') {
-                            break;
-                        }
+                    while !self.mode.ends_comment(b, self.pos) {
                         self.pos += 1;
                     }
                 }
@@ -204,6 +196,7 @@ impl<'a> Lexer<'a> {
             b'-' => (Tok::Minus, 1),
             b'*' => (Tok::Star, 1),
             b'/' => (Tok::Slash, 1),
+            b'%' if matches!(self.mode, ExprMode::BlockTag) && at(1) == Some(b'}') => (Tok::BlockEnd, 2),
             b'%' => (Tok::Percent, 1),
             b'^' => (Tok::Caret, 1),
             b'!' if at(1) == Some(b'=') => (Tok::NotEq, 2),
@@ -319,10 +312,9 @@ mod tests {
     use super::*;
     use Tok::*;
 
-    /// Every token of `src`, with its text, up to the end. `delimited` reads it
-    /// as the inside of a `${...}`.
-    fn lex(src: &str, delimited: bool) -> Vec<(Tok, &str)> {
-        let mut lexer = Lexer::new(src, 0, delimited);
+    /// Every token of `src`, with its text, up to the end.
+    fn lex(src: &str, mode: ExprMode) -> Vec<(Tok, &str)> {
+        let mut lexer = Lexer::new(src, 0, mode);
         let mut tokens = Vec::new();
         loop {
             let token = lexer.next().unwrap_or_else(|e| panic!("{:?}: {}", src, e));
@@ -334,12 +326,12 @@ mod tests {
     }
 
     fn tokens(src: &str) -> Vec<(Tok, &str)> {
-        lex(src, false)
+        lex(src, ExprMode::Standalone)
     }
 
     /// The message and span of the first error in `src`.
     fn lex_error(src: &str) -> (String, Range<usize>) {
-        let mut lexer = Lexer::new(src, 0, false);
+        let mut lexer = Lexer::new(src, 0, ExprMode::Standalone);
         loop {
             match lexer.next() {
                 Ok(token) if token.tok == End => panic!("no error in {:?}", src),
@@ -359,7 +351,7 @@ mod tests {
 
     /// The value of `src`, a single literal.
     fn literal(src: &str) -> Result<Primitive> {
-        let mut lexer = Lexer::new(src, 0, false);
+        let mut lexer = Lexer::new(src, 0, ExprMode::Standalone);
         let token = lexer.next().unwrap();
         assert_eq!(lexer.next().unwrap().tok, End, "{:?} is one token", src);
         lexer.literal(token)
@@ -518,12 +510,12 @@ mod tests {
     /// one it also ends at a `}`, which is then a token.
     #[test]
     fn comments_end_at_a_brace_only_inside_an_interpolation() {
-        assert_eq!(lex("1 // a } b", false), [(Int, "1")]);
-        assert_eq!(lex("1 // a } b\n}", false), [(Int, "1"), (RBrace, "}")]);
-        assert_eq!(lex("1 // a } b", true), [(Int, "1"), (RBrace, "}"), (Ident, "b")]);
-        assert_eq!(lex("// a\nx}", true), [(Ident, "x"), (RBrace, "}")]);
+        assert_eq!(lex("1 // a } b", ExprMode::Standalone), [(Int, "1")]);
+        assert_eq!(lex("1 // a } b\n}", ExprMode::Standalone), [(Int, "1"), (RBrace, "}")]);
+        assert_eq!(lex("1 // a } b", ExprMode::Interpolation), [(Int, "1"), (RBrace, "}"), (Ident, "b")]);
+        assert_eq!(lex("// a\nx}", ExprMode::Interpolation), [(Ident, "x"), (RBrace, "}")]);
         // a `}` in a string is not one
-        assert_eq!(lex("'//}' // c}", true), [(Str, "'//}'"), (RBrace, "}")]);
+        assert_eq!(lex("'//}' // c}", ExprMode::Interpolation), [(Str, "'//}'"), (RBrace, "}")]);
     }
 
     /// Tokens are read on demand from where the lexer starts, with positions in
@@ -531,7 +523,7 @@ mod tests {
     #[test]
     fn tokens_are_read_lazily_with_positions_in_the_whole_source() {
         let src = "ab ${ 12 } @ é";
-        let mut lexer = Lexer::new(src, 5, true);
+        let mut lexer = Lexer::new(src, 5, ExprMode::Interpolation);
         let int = lexer.next().unwrap();
         assert_eq!((int.tok, int.span()), (Int, 6..8));
         let close = lexer.peek().unwrap();

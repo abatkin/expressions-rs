@@ -212,9 +212,10 @@ impl<'a> Comparisons<'a> {
     }
 }
 
-/// The other operand as `T`, as the built-in types' `equals` has always
-/// recognised it: through its `as_any`.
-fn as_object<T: 'static>(value: &Value) -> Option<&T> {
+/// `value` as `T`, if its `as_any` returns one. This is how the built-in types'
+/// `equals` has always recognised the other operand, and how
+/// [`Value::as_list`] and [`Value::as_dict`] recognise theirs.
+pub(crate) fn as_object<T: 'static>(value: &Value) -> Option<&T> {
     match value {
         Value::Object(obj) => obj.as_any().downcast_ref::<T>(),
         Value::Primitive(_) => None,

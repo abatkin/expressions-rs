@@ -33,7 +33,9 @@ impl DictObject {
         DictObject { map }
     }
 
-    pub(crate) fn entries(&self) -> &BTreeMap<String, Value> {
+    /// The entries, sorted by key. To read a [`Value`] that may be a
+    /// dictionary, use [`Value::as_dict`].
+    pub fn entries(&self) -> &BTreeMap<String, Value> {
         &self.map
     }
 }

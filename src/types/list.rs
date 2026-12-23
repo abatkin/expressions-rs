@@ -24,7 +24,9 @@ impl ListObject {
         ListObject { list }
     }
 
-    pub(crate) fn items(&self) -> &[Value] {
+    /// The elements, in order. To read a [`Value`] that may be a list, use
+    /// [`Value::as_list`].
+    pub fn items(&self) -> &[Value] {
         &self.list
     }
 }

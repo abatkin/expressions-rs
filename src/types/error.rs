@@ -81,6 +81,10 @@ impl Drop for Located {
 #[derive(ThisError, Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ErrorKind {
+    #[error("cannot iterate {0}")]
+    NotIterable(String),
+    #[error("template {0} limit exceeded")]
+    LimitExceeded(&'static str),
     #[error("unable to resolve variable: {0:?}")]
     ResolveFailed(String),
     #[error("variable is not callable")]

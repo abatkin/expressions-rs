@@ -8,6 +8,7 @@
 //! deep input costs, not the native stack.
 
 mod lexer;
+pub(crate) mod tag;
 
 use crate::types::error::{Error, Result};
 use crate::types::expression::{BinaryOp, Expression, Node, NodeId, NodeKind, UnaryOp};
@@ -43,9 +44,17 @@ pub struct ParseOptions {
     /// native stack they need does not depend on this limit. What it bounds is
     /// the memory and time a deeply nested input costs to parse.
     pub max_depth: usize,
+    /// Maximum number of enclosing if and for blocks in a block template. Defaults to 256.
+    pub max_block_depth: usize,
 }
 
 impl ParseOptions {
+    /// Set the block nesting limit independently of expression depth.
+    pub fn with_max_block_depth(mut self, depth: usize) -> Self {
+        self.max_block_depth = depth;
+        self
+    }
+
     /// These options with [`ParseOptions::max_depth`] set to `max_depth`.
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
@@ -55,7 +64,10 @@ impl ParseOptions {
 
 impl Default for ParseOptions {
     fn default() -> Self {
-        Self { max_depth: DEFAULT_MAX_DEPTH }
+        Self {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_block_depth: 256,
+        }
     }
 }
 
@@ -66,31 +78,53 @@ pub fn parse_expression(input: &str) -> Result<Expression> {
 
 /// As [`parse_expression`], with the given limits.
 pub fn parse_expression_with(input: &str, options: &ParseOptions) -> Result<Expression> {
-    parse_internal(&Arc::from(input), 0, Rule::Program, options).map(|r| r.0)
+    parse_internal(&Arc::from(input), 0, ExprMode::Standalone, options).map(|r| r.0)
 }
 
-/// What [`parse_internal`] parses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rule {
-    /// One expression, then the end of the source.
-    Program,
-    /// The inside of a `${...}`: one expression, then the `}` that closes it. A
-    /// comment in it also ends at a `}`, so it cannot swallow the delimiter.
-    DelimitedExpr,
+/// How an expression ends in its surrounding source.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExprMode {
+    Standalone,
+    /// The expression inside `${...}`.
+    Interpolation,
+    BlockTag,
+}
+
+impl ExprMode {
+    /// The lexer stops before the delimiter so the parser can consume it.
+    fn ends_comment(self, source: &[u8], pos: usize) -> bool {
+        let rest = &source[pos..];
+        let line_end = rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
+        match self {
+            Self::Standalone => line_end,
+            Self::Interpolation => line_end || rest.starts_with(b"}"),
+            Self::BlockTag => line_end || rest.starts_with(b"%}"),
+        }
+    }
+
+    fn root_end(self) -> Tok {
+        match self {
+            Self::Standalone => Tok::End,
+            Self::Interpolation => Tok::RBrace,
+            Self::BlockTag => Tok::BlockEnd,
+        }
+    }
+
+    fn expected_after_root(self) -> &'static str {
+        match self {
+            Self::Standalone => "an operator or the end of the expression",
+            Self::Interpolation => "an operator or '}'",
+            Self::BlockTag => "an operator or '%}'",
+        }
+    }
 }
 
 /// Parses the expression starting at byte `offset` of `source`. Returns it with
-/// how far past `offset` the parse consumed (for [`Rule::DelimitedExpr`],
+/// how far past `offset` the parse consumed (for [`ExprMode::Interpolation`],
 /// through the closing `}`). Its spans, and the positions of any error, are
 /// offsets into the whole of `source`, which it shares.
-pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, rule: Rule, options: &ParseOptions) -> Result<(Expression, usize)> {
-    let delimited = rule == Rule::DelimitedExpr;
-    let mut parser = Parser {
-        lexer: Lexer::new(source, offset, delimited),
-        max_depth: options.max_depth,
-        nodes: Vec::new(),
-        frames: Vec::new(),
-    };
+pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, mode: ExprMode, options: &ParseOptions) -> Result<(Expression, usize)> {
+    let mut parser = Parser::new(source, offset, mode, options);
     let end = parser.run()?;
     debug_assert!(parser.frames.is_empty());
     Ok((Expression::from_nodes(source.clone(), parser.nodes), end - offset))
@@ -197,7 +231,16 @@ struct Parser<'a> {
     frames: Vec<Frame>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, offset: usize, mode: ExprMode, options: &ParseOptions) -> Self {
+        Self {
+            lexer: Lexer::new(source, offset, mode),
+            max_depth: options.max_depth,
+            nodes: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
     /// Parses the whole expression, returning the offset just past its end.
     fn run(&mut self) -> Result<usize> {
         let mut step = Step::Expr(0);
@@ -213,15 +256,10 @@ impl Parser<'_> {
         }
     }
 
-    /// After the root expression: the end of the source, or the `}` closing an
-    /// interpolation.
+    /// After the root expression: the end of the source, or the closing delimiter.
     fn finish(&mut self) -> Result<usize> {
-        let token = self.lexer.next()?;
-        match (self.lexer.delimited(), token.tok) {
-            (false, Tok::End) | (true, Tok::RBrace) => Ok(token.end),
-            (false, _) => Err(self.expected("an operator or the end of the expression", token)),
-            (true, _) => Err(self.expected("an operator or '}'", token)),
-        }
+        let mode = self.lexer.mode;
+        Ok(self.expect(mode.root_end(), mode.expected_after_root())?.end)
     }
 
     /// Fails, at `at`, if something `depth` levels deep would exceed the limit.
@@ -571,7 +609,7 @@ mod tests {
     #[test]
     fn test_interpolated_expr() {
         let input: Arc<str> = Arc::from("ab${123}x");
-        let (expr, idx) = parse_internal(&input, 4, Rule::DelimitedExpr, &ParseOptions::default()).unwrap();
+        let (expr, idx) = parse_internal(&input, 4, ExprMode::Interpolation, &ParseOptions::default()).unwrap();
         assert_eq!(structure(&expr), "123");
         assert_eq!(idx, 4);
         // positions are in the whole input, which the expression shares
