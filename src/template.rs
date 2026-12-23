@@ -106,7 +106,7 @@ impl Template {
             // they would be relative to the slice, earlier and possibly on the
             // wrong line.
             let start = dollar + 2;
-            let (expr, consumed) = parser::parse_internal(&source, start, parser::Rule::DelimitedExpr, options)?;
+            let (expr, consumed) = parser::parse_internal(&source, start, parser::ExprMode::Interpolation, options)?;
             let end = start + consumed;
             segments.push(Segment::Expression { expr, span: dollar..end });
             pos = end;
@@ -388,6 +388,13 @@ mod tests {
         // ..........................01234567890
         assert_eq!(parse_failure("a ${// c} lost\nx} b"), (1, 9, 8));
         assert_eq!(parse_failure("a ${ // c} lost\nx} b"), (1, 10, 9));
+    }
+
+    #[test]
+    fn percent_is_modulo_in_an_interpolation() {
+        assert_eq!(eval("${10 % 3}"), "1");
+        assert_eq!(parse_failure("${10 %}"), (1, 7, 6));
+        assert_eq!(eval("${1 // %} x"), "1 x");
     }
 
     /// Each segment: an expression's text with the span of its whole `${...}`,
