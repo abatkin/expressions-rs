@@ -5,12 +5,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use saphyr::{ScalarOwned as Scalar, YamlOwned as Yaml};
 use serde_json::Value as Json;
-use serde_yaml_ng::{Mapping, Value as Yaml};
 use simple_expressions::evaluator::{self, VariableResolver};
 use simple_expressions::types::{dict, list, value::Value};
 
 mod properties;
+mod yaml;
 
 #[derive(Default)]
 pub struct Variables(BTreeMap<String, Value>);
@@ -75,10 +76,10 @@ fn load_file(path: &Path, expressions: bool, vars: &mut Variables, overrides: &H
             return Ok(());
         }
         let value = match data {
-            Entry::Text(s) | Entry::Json(Json::String(s)) | Entry::Yaml(Yaml::String(s)) | Entry::Toml(toml::Value::String(s)) if expressions => evaluator::evaluate(&s, vars).map_err(anyhow::Error::from),
+            Entry::Text(s) | Entry::Json(Json::String(s)) | Entry::Yaml(Yaml::Value(Scalar::String(s))) | Entry::Toml(toml::Value::String(s)) if expressions => evaluator::evaluate(&s, vars).map_err(anyhow::Error::from),
             Entry::Text(s) => Ok(s.into()),
             Entry::Json(value) => json_literal(value),
-            Entry::Yaml(value) => yaml_literal(value),
+            Entry::Yaml(value) => yaml::literal(value),
             Entry::Toml(value) => Ok(toml_literal(value)),
         }
         .with_context(|| format!("variable {key:?}"))?;
@@ -99,11 +100,8 @@ fn load_file(path: &Path, expressions: bool, vars: &mut Variables, overrides: &H
             }
         }
         "yaml" | "yml" => {
-            let Yaml::Mapping(entries) = serde_yaml_ng::from_str(&text)? else {
-                bail!("expected a mapping of variable names to values")
-            };
-            for (key, value) in yaml_entries(entries)? {
-                assign(yaml_key(key)?, Entry::Yaml(value))?;
+            for (key, value) in yaml::load(&text)? {
+                assign(key, Entry::Yaml(value))?;
             }
         }
         "toml" => {
@@ -114,53 +112,6 @@ fn load_file(path: &Path, expressions: bool, vars: &mut Variables, overrides: &H
         _ => bail!("expected .json, .yaml, .yml, .toml or .properties"),
     }
     Ok(())
-}
-
-// apply_merge() swaps the last entry into the merge key's slot. That can
-// move an expression ahead of its inputs. Expand each merge in place instead.
-fn yaml_entries(mut entries: Mapping) -> Result<Mapping> {
-    let Some(merge) = entries.get_mut("<<") else { return Ok(entries) };
-    let sources = match std::mem::take(merge) {
-        Yaml::Sequence(sources) => sources,
-        source => vec![source],
-    };
-    let mut inherited = Mapping::new();
-    for source in sources {
-        let Yaml::Mapping(source) = source else { bail!("expected a mapping in YAML merge") };
-        for (key, value) in yaml_entries(source)? {
-            // Explicit entries keep their own position. Earlier sources win.
-            if !entries.contains_key(&key) {
-                inherited.entry(key).or_insert(value);
-            }
-        }
-    }
-    let mut expanded = Mapping::new();
-    for (key, value) in entries {
-        if key == "<<" {
-            expanded.extend(std::mem::take(&mut inherited));
-        } else {
-            expanded.insert(key, value);
-        }
-    }
-    Ok(expanded)
-}
-
-fn yaml_key(key: Yaml) -> Result<String> {
-    let Yaml::String(key) = key else { bail!("expected a string key in YAML mapping") };
-    Ok(key)
-}
-
-fn yaml_literal(data: Yaml) -> Result<Value> {
-    Ok(match data {
-        Yaml::Null => bail!("null is unsupported, use a quoted string or omit the key"),
-        Yaml::Bool(b) => b.into(),
-        Yaml::String(s) => s.into(),
-        Yaml::Number(n) if n.is_f64() => n.as_f64().unwrap().into(),
-        Yaml::Number(n) => n.as_i64().context("integer outside signed 64-bit range")?.into(),
-        Yaml::Sequence(items) => list::new(items.into_iter().map(yaml_literal).collect::<Result<_>>()?),
-        Yaml::Mapping(entries) => dict::new(yaml_entries(entries)?.into_iter().map(|(key, value)| Ok((yaml_key(key)?, yaml_literal(value)?))).collect::<Result<_>>()?),
-        Yaml::Tagged(_) => bail!("custom YAML tags are unsupported"),
-    })
 }
 
 fn toml_literal(data: toml::Value) -> Value {

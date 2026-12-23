@@ -12,7 +12,8 @@ simple-expressions = { path = ".." }
 anyhow = "1"
 clap = "4.5"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
-serde_yaml_ng = "0.10"
+saphyr = { version = "0.4.1", default-features = false }
+saphyr-parser = "0.4.1"
 toml = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

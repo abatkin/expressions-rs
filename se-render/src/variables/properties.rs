@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 const SPACE: [char; 3] = [' ', '\t', '\x0c'];
 
 pub(super) fn load(text: &str, mut assign: impl FnMut(String, String) -> Result<()>) -> Result<()> {
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
     let mut lines = normalized.split(['\r', '\n']).enumerate();
     while let Some((index, first)) = lines.next() {
         let first = first.trim_start_matches(SPACE);

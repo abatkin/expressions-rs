@@ -232,3 +232,74 @@ fn malformed_properties_escapes_report_the_starting_line() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("bad.properties: line 3"));
     }
 }
+
+#[test]
+fn properties_bom_does_not_hide_the_first_override_or_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("defaults.json");
+    let file = dir.path().join("override.properties");
+    fs::write(&base, r#"{"name":"Guest"}"#).unwrap();
+    for prefix in ["\u{feff}", "\u{feff}# comment\r\n"] {
+        fs::write(&file, format!("{prefix}name = Ada\r\nsuffix = \u{feff}!\r\n")).unwrap();
+        let args = ["--var-file", base.to_str().unwrap(), "--var-file", file.to_str().unwrap()];
+        success(render(&args, "${name}${suffix} ${vars.length}"), "Ada\u{feff}! 2");
+    }
+}
+
+#[test]
+fn yaml_scalar_keys_are_accessible_as_text() {
+    let data = "404: missing\ntrue: enabled\ncodes: {404: Not Found, false: disabled, 1.5: fraction}\n";
+    let template = r#"${vars["404"]} ${vars["true"]} ${codes["404"]} ${codes["false"]} ${codes["1.5"]}"#;
+    success(render_file("keys.yml", data, template), "missing enabled Not Found disabled fraction");
+}
+
+#[test]
+fn yaml_duplicate_keys_after_conversion_are_errors() {
+    for (data, key) in [
+        (r#"{404: missing, "404": hidden}"#, "404"),
+        (r#"nested: [{"true": enabled, true: hidden}]"#, "true"),
+        (r#"codes: {<<: {404: missing}, "404": hidden}"#, "404"),
+    ] {
+        let output = render_file("duplicate.yml", data, "");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(message.contains("duplicate") && message.contains(key), "{message}");
+    }
+}
+
+#[test]
+fn yaml_integer_limits_do_not_affect_quoted_ids_or_floats() {
+    let id = "340282366920938463463374607431768211456";
+    for n in [id, "-340282366920938463463374607431768211456", "9223372036854775808", "-9223372036854775809"] {
+        for data in [format!("id: {n}"), format!("list: [{{id: {n}}}]")] {
+            let output = render_file("large.yml", &data, "");
+            assert!(!output.status.success(), "{data}");
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains("64-bit"), "{message}");
+        }
+    }
+    let data = format!("id: '{id}'\nf: 1e40\nbounds: [-9223372036854775808, 9223372036854775807]");
+    success(render_file("ok.yml", &data, r#"${id} ${f == 1e40} ${bounds.join(",")}"#), &format!("{id} true -9223372036854775808,9223372036854775807"));
+}
+
+#[test]
+fn yaml_plain_numbers_keep_their_types() {
+    let data = "\u{feff}id: 007\nvalues: [0b11, +0o10, -0x10, 1.5, 2e3]\n";
+    success(render_file("numbers.yaml", data, r#"${id == '007'} ${values.join(',')}"#), "true 3,8,-16,1.5,2000");
+    for value in ["0x8000000000000000", "!!int 340282366920938463463374607431768211456"] {
+        let result = render_file("big.yml", &format!("value: {value}"), "");
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("64-bit"));
+    }
+}
+
+#[test]
+fn yaml_rejects_multiple_documents_and_excessive_nesting() {
+    let nested = format!("x: {}1{}", "[".repeat(128), "]".repeat(128));
+    for (text, problem) in [("x: 1\n---\ny: 2\n", "one YAML document"), (nested.as_str(), "nesting")] {
+        let output = render_file("bad.yml", text, "");
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(problem), "{message}");
+    }
+}
