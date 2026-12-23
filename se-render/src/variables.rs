@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::Value as Json;
 use simple_expressions::evaluator::{self, VariableResolver};
-use simple_expressions::types::{dict, list, primitive::Primitive, value::Value};
+use simple_expressions::types::{dict, list, value::Value};
 
 mod properties;
 mod yaml;
@@ -75,13 +75,10 @@ fn load_file(path: &Path, expressions: bool, vars: &mut Variables, overrides: &H
             return Ok(());
         }
         let value = match data {
-            Entry::Text(s) | Entry::Json(Json::String(s)) | Entry::Toml(toml::Value::String(s)) if expressions => evaluator::evaluate(&s, vars).map_err(anyhow::Error::from),
+            Entry::Text(s) | Entry::Yaml(yaml::Node::Text(s)) | Entry::Json(Json::String(s)) | Entry::Toml(toml::Value::String(s)) if expressions => evaluator::evaluate(&s, vars).map_err(anyhow::Error::from),
             Entry::Text(s) => Ok(s.into()),
             Entry::Json(value) => json_literal(value),
-            Entry::Yaml(value) => yaml::literal(&value).and_then(|value| match value {
-                Value::Primitive(Primitive::Str(s)) if expressions => Ok(evaluator::evaluate(&s, vars)?),
-                other => Ok(other),
-            }),
+            Entry::Yaml(value) => yaml::literal(value),
             Entry::Toml(value) => Ok(toml_literal(value)),
         }
         .with_context(|| format!("variable {key:?}"))?;

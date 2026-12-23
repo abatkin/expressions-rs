@@ -259,6 +259,7 @@ fn yaml_duplicate_keys_after_conversion_are_errors() {
         (r#"{404: missing, "404": hidden}"#, "404"),
         (r#"nested: [{"true": enabled, true: hidden}]"#, "true"),
         (r#"codes: {<<: {404: missing}, "404": hidden}"#, "404"),
+        (r#"flags: {<<: [{true: enabled}, {"true": disabled}]}"#, "true"),
     ] {
         let output = render_file("duplicate.yml", data, "");
         let message = String::from_utf8_lossy(&output.stderr);
@@ -270,7 +271,7 @@ fn yaml_duplicate_keys_after_conversion_are_errors() {
 #[test]
 fn yaml_integer_limits_do_not_affect_quoted_ids_or_floats() {
     let id = "340282366920938463463374607431768211456";
-    for n in [id, "-340282366920938463463374607431768211456", "9223372036854775808", "-9223372036854775809"] {
+    for n in ["340282366920938463463374607431768211455", "-170141183460469231731687303715884105728", "9223372036854775808", "-9223372036854775809"] {
         for data in [format!("id: {n}"), format!("list: [{{id: {n}}}]")] {
             let output = render_file("large.yml", &data, "");
             assert!(!output.status.success(), "{data}");
@@ -286,17 +287,17 @@ fn yaml_integer_limits_do_not_affect_quoted_ids_or_floats() {
 fn yaml_plain_numbers_keep_their_types() {
     let data = "\u{feff}id: 007\nvalues: [0b11, +0o10, -0x10, 1.5, 2e3]\n";
     success(render_file("numbers.yaml", data, r#"${id == '007'} ${values.join(',')}"#), "true 3,8,-16,1.5,2000");
-    for value in ["0x8000000000000000", "!!int 340282366920938463463374607431768211456"] {
+    for (value, problem) in [("0x8000000000000000", "64-bit"), ("!!int 340282366920938463463374607431768211456", "expected an integer")] {
         let result = render_file("big.yml", &format!("value: {value}"), "");
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("64-bit"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(problem));
     }
 }
 
 #[test]
 fn yaml_rejects_multiple_documents_and_excessive_nesting() {
     let nested = format!("x: {}1{}", "[".repeat(128), "]".repeat(128));
-    for (text, problem) in [("x: 1\n---\ny: 2\n", "one YAML document"), (nested.as_str(), "nesting")] {
+    for (text, problem) in [("x: 1\n---\ny: 2\n", "more than one document"), (nested.as_str(), "recursion limit")] {
         let output = render_file("bad.yml", text, "");
         assert!(!output.status.success());
         let message = String::from_utf8_lossy(&output.stderr);
@@ -323,14 +324,34 @@ second]
 }
 
 #[test]
-fn yaml_alias_depth_is_checked_before_expansion() {
+fn yaml_alias_expansion_respects_the_depth_limit() {
     let mut data = format!("a0: &a0 {}1{}\n", "[".repeat(120), "]".repeat(120));
     for i in 1..38 {
         data.push_str(&format!("a{i}: &a{i} {}*a{}{}\n", "[".repeat(120), i - 1, "]".repeat(120)));
     }
     let output = render_file("deep.yml", &data, "");
     assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("nesting"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("recursion limit"));
+}
+
+#[test]
+fn yaml_rejects_excessive_alias_repetition() {
+    let mut data = String::from("a0: &a0 1\n");
+    for i in 1..20 {
+        let prev = i - 1;
+        data.push_str(&format!("a{i}: &a{i} [*a{prev}, *a{prev}]\n"));
+    }
+    let output = render_file("aliases.yml", &data, "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("repetition limit"));
+}
+
+#[test]
+fn yaml_overrides_skip_unsupported_values_before_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overrides.yaml");
+    fs::write(&path, "n: [null]\nid: 9223372036854775808\nlabel: id + n\n").unwrap();
+    success(render(&["--expr-file", path.to_str().unwrap(), "--var", "id=A", "--var", "n=42"], "${label}"), "A42");
 }
 
 #[test]
@@ -346,7 +367,7 @@ fn yaml_accepts_aliases_at_the_depth_limit_and_rejects_recursive_aliases() {
     success(render_file("boundary.yml", &data, "${b.length}"), "1");
     let output = render_file("cycle.yml", "x: &x [*x]", "");
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("recursive YAML alias"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("recursion limit"));
 }
 
 #[test]

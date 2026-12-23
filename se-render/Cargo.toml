@@ -11,9 +11,11 @@ description = "Render Simple Expressions templates from files or stdin"
 simple-expressions = { path = ".." }
 anyhow = "1"
 clap = "4.5"
-libyaml-safer = "0.3"
+indexmap = "2"
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 toml = { version = "1", features = ["preserve_order"] }
+yaml_serde = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
