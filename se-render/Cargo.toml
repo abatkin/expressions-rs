@@ -1,0 +1,21 @@
+[package]
+name = "se-render"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Render Simple Expressions templates from files or stdin"
+
+[dependencies]
+simple-expressions = { path = ".." }
+anyhow = "1"
+clap = "4.5"
+encoding_rs = "0.8"
+java-properties = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+toml = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -2,6 +2,7 @@
 
 ## 0.8.0 Block templates
 
+- Added the `se-render` CLI workspace member for rendering block templates with command-line variables and literal or expression files in JSON, YAML, TOML and Java properties formats.
 - Added opt-in `template::BlockTemplate` with conditionals, scoped loops, comments, static inspection and located errors. Inline `Template` syntax is unchanged.
 - Added an independent block depth limit to `ParseOptions` and optional iteration and output budgets in `template::EvalLimits`.
 - Added `Value::as_list` and `Value::as_dict` to read the contents of a list or dictionary by reference, and made `ListObject::items` and `DictObject::entries` public.
