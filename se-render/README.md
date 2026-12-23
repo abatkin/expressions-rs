@@ -63,6 +63,10 @@ All four flags are repeatable. The order of evaluation is as follows.
 File extensions select the parser. Use a top-level mapping with unique
 string keys in JSON, YAML (`.yaml` or `.yml`) or TOML. Use `.properties`
 for Java-style key/value pairs with comments, continuations and escapes.
+Java Unicode escapes support UTF-16 surrogate pairs such as `\uD83D\uDE00`.
+YAML merges (`<<`) insert inherited keys at the merge position. Explicit
+keys take precedence and keep their own position. In a sequence of merge
+sources, earlier mappings take precedence.
 Access a key such as `app.name` through `vars["app.name"]`. The special
 name `vars` exposes all input bindings, including `vars["vars"]` if defined.
 

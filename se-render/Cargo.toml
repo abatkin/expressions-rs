@@ -11,9 +11,7 @@ description = "Render Simple Expressions templates from files or stdin"
 simple-expressions = { path = ".." }
 anyhow = "1"
 clap = "4.5"
-encoding_rs = "0.8"
-java-properties = "2"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_yaml_ng = "0.10"
 toml = { version = "1", features = ["preserve_order"] }
 

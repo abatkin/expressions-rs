@@ -142,3 +142,93 @@ fn invalid_data_names_the_file_and_problem() {
         assert!(message.contains(name) && message.contains(expected), "{message}");
     }
 }
+
+fn render_file(name: &str, data: &str, template: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(name);
+    fs::write(&file, data).unwrap();
+    render(&["--var-file", file.to_str().unwrap()], template)
+}
+
+#[test]
+fn json_integer_limits_and_explicit_floats() {
+    for number in ["18446744073709551616", "-9223372036854775809"] {
+        for data in [format!(r#"{{"id":{number}}}"#), format!(r#"{{"id":[{{"n":{number}}}]}}"#)] {
+            let output = render_file("big.json", &data, "");
+            assert!(!output.status.success(), "{data}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("64-bit"));
+        }
+    }
+    let data = r#"{"bounds":[-9223372036854775808,9223372036854775807],"f":2.5e1}"#;
+    success(render_file("ok.json", data, r#"${bounds.join(",")} ${f}"#), "-9223372036854775808,9223372036854775807 25");
+}
+
+#[test]
+fn yaml_merge_inherits_missing_keys_and_preserves_explicit_values() {
+    let data = "base: &b\n  host: h\n  port: 1\nprod:\n  <<: *b\n  port: 2\n";
+    success(render_file("env.yml", data, r#"${prod["host"]}:${prod["port"]} ${prod.length}"#), "h:2 2");
+}
+
+#[test]
+fn yaml_non_finite_floats_are_numbers() {
+    success(render_file("numbers.yaml", "x: .inf\nitems: [-.Inf, .NaN]", "${x} ${items[0]} ${items[1]}"), "inf -inf NaN");
+}
+
+#[test]
+fn properties_decode_surrogate_pairs_and_preserve_escaped_backslashes() {
+    let data = r#"\uD83D\uDE00 = \uD83D\uDE03
+literal = \\uD83D\\uDE00
+mixed = \\\uD83D\uDE00"#;
+    success(render_file("emoji.properties", data, r#"${vars["😀"]} ${literal} ${mixed}"#), r"😃 \uD83D\uDE00 \😀");
+}
+
+#[test]
+fn properties_skip_comments_but_keep_continuation_text() {
+    let data = "  # path C:\\users\\new\\\r\nx = abc\\\r\n  #def\\\r\n  !ghi\r\n\t! \\uBAD\n";
+    success(render_file("comments.properties", data, "${x}"), "abc#def!ghi");
+}
+
+#[test]
+fn properties_final_continuation_keeps_the_value() {
+    for end in ["", "\n", "\r\n"] {
+        let data = format!("x=1\nz=old\nz=new\\{end}");
+        success(render_file("end.properties", &data, "${z}"), "new");
+    }
+    success(render_file("end.properties", r"z=new\\", "${z}"), r"new\");
+}
+
+#[test]
+fn yaml_merges_preserve_expression_order_and_resolve_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("defaults.yml");
+    let data = r#"
+<<: [{base: 3, result: 0}, {base: 5}]
+foo: base + 2
+result: foo * 5
+defaults: &defaults {host: localhost}
+dev: &dev {<<: *defaults, port: 80}
+prod: {<<: *dev, port: 443}
+"#;
+    fs::write(&file, data).unwrap();
+    success(render(&["--expr-file", file.to_str().unwrap()], r#"${result} ${prod["host"]}:${prod["port"]}"#), "25 localhost:443");
+}
+
+#[test]
+fn properties_split_unescaped_separators_before_decoding() {
+    let data = r#"\#a\ b\:c\=d : \ leading\tvalue\!
+key\ with\ spaces   =\uD83D\
+     \uDE00
+bare"#;
+    let template = r##"${vars["#a b:c=d"]} ${vars["key with spaces"]} ${bare.length}"##;
+    success(render_file("keys.properties", data, template), " leading\tvalue! 😀 0");
+}
+
+#[test]
+fn malformed_properties_escapes_report_the_starting_line() {
+    for escape in [r"\uZZZZ", r"\u123", r"\uD83D", r"\uDE00"] {
+        let text = format!("# comment\n! comment\nentry=continued\\\n {escape}");
+        let result = render_file("bad.properties", &text, "");
+        assert!(!result.status.success(), "{escape}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("bad.properties: line 3"));
+    }
+}
