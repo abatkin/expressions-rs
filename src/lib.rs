@@ -46,7 +46,8 @@
 //! `}` that closes it, whichever comes first.
 //!
 //! **Templates.** Each `${expr}` is replaced by the value of `expr`; `$${` is a
-//! literal `${`, and any other `$` is literal text.
+//! literal `${`, and any other `$` is literal text. To read a single `${...}`
+//! embedded in a format of your own, use [`parser::parse_interpolation_at`].
 //! Use [`template::BlockTemplate`] to opt into conditional blocks, loops
 //! and comments. In directives, `//` stops at the line ending or `%}`.
 //!
