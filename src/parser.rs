@@ -81,9 +81,81 @@ pub fn parse_expression_with(input: &str, options: &ParseOptions) -> Result<Expr
     parse_internal(&Arc::from(input), 0, ExprMode::Standalone, options).map(|r| r.0)
 }
 
+/// Parse the one `${...}` that starts at byte `start` of `source`, for a host
+/// language that embeds interpolations in tokens of its own.
+///
+/// `start` is the offset of the `$`. Returns the expression and the offset just
+/// past the closing `}`, so the whole interpolation is `start..end` and the host
+/// resumes reading at `end`. Nothing after the `}` is read, and `source` is
+/// shared rather than copied, so a host can call this for each interpolation in
+/// a large file.
+///
+/// The syntax and limits are those of a `${...}` in
+/// [`Template::parse_with`](crate::template::Template::parse_with). Spans in the
+/// expression, and the locations of errors from parsing or evaluating it, are
+/// positions in the whole of `source`.
+///
+/// Finding the opener is up to the host, and so are its quoting and escapes:
+/// given `$${x}`, this fails at byte 0 but parses `${x}` at byte 1. Whitespace
+/// inside an interpolation includes line breaks, so an unclosed one can run on
+/// into later lines. A host that does not want that can check `start..end` for
+/// a line break.
+///
+/// # Errors
+///
+/// Every failure is an [`ErrorKind::Parse`](crate::types::error::ErrorKind::Parse)
+/// with a location:
+/// - If `source` ends where the interpolation still needs a token, the error is
+///   at its `${`. Any other syntax error is at the text that caused it.
+/// - If there is no `${` at `start`, including when `start` is out of bounds or
+///   inside a character, the error is at the nearest character boundary at or
+///   before `start`.
+///
+/// ```
+/// use std::sync::Arc;
+/// use simple_expressions::parser::{parse_interpolation_at, ParseOptions};
+///
+/// // A host format where a word ends at a space, and `#` starts a comment.
+/// let source: Arc<str> = "create-dir ~/${paths['my notes']}/today # ${unfinished".into();
+/// let options = ParseOptions::default();
+///
+/// let start = source.find('~').unwrap();
+/// let mut pos = start;
+/// let mut found = Vec::new();
+/// while let Some(c) = source[pos..].chars().next() {
+///     if source[pos..].starts_with("${") {
+///         let (expr, end) = parse_interpolation_at(&source, pos, &options)?;
+///         found.push((expr, pos..end));
+///         pos = end; // resume just past the `}`
+///     } else if c == ' ' {
+///         break;
+///     } else {
+///         pos += c.len_utf8();
+///     }
+/// }
+///
+/// // The space inside the interpolation did not end the word, and the comment
+/// // was never parsed.
+/// assert_eq!(&source[start..pos], "~/${paths['my notes']}/today");
+/// let (expr, range) = &found[0];
+/// assert_eq!(expr.as_str(), "paths['my notes']");
+/// assert_eq!(&source[range.clone()], "${paths['my notes']}");
+/// # Ok::<(), simple_expressions::types::error::Error>(())
+/// ```
+pub fn parse_interpolation_at(source: &Arc<str>, start: usize, options: &ParseOptions) -> Result<(Expression, usize)> {
+    // `get` rather than slicing: `start` may be out of bounds or inside a character.
+    if !source.get(start..).is_some_and(|rest| rest.starts_with(INTERPOLATION_OPEN)) {
+        let at = (0..=start.min(source.len())).rev().find(|&i| source.is_char_boundary(i)).expect("0 is a boundary");
+        return Err(parse_error(source, at..at, format!("expected '{INTERPOLATION_OPEN}' at byte {start}")));
+    }
+    parse_internal(source, start + INTERPOLATION_OPEN.len(), ExprMode::Interpolation, options)
+}
+
+const INTERPOLATION_OPEN: &str = "${";
+
 /// How an expression ends in its surrounding source.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ExprMode {
+enum ExprMode {
     Standalone,
     /// The expression inside `${...}`.
     Interpolation,
@@ -119,15 +191,16 @@ impl ExprMode {
     }
 }
 
-/// Parses the expression starting at byte `offset` of `source`. Returns it with
-/// how far past `offset` the parse consumed (for [`ExprMode::Interpolation`],
-/// through the closing `}`). Its spans, and the positions of any error, are
-/// offsets into the whole of `source`, which it shares.
-pub(crate) fn parse_internal(source: &Arc<str>, offset: usize, mode: ExprMode, options: &ParseOptions) -> Result<(Expression, usize)> {
+/// Parses the expression starting at byte `offset` of `source`, just past its
+/// opening delimiter if `mode` has one. Returns it with the offset just past its
+/// end (for [`ExprMode::Interpolation`], past the closing `}`). That, its spans,
+/// and the positions of any error are offsets into the whole of `source`, which
+/// it shares.
+fn parse_internal(source: &Arc<str>, offset: usize, mode: ExprMode, options: &ParseOptions) -> Result<(Expression, usize)> {
     let mut parser = Parser::new(source, offset, mode, options);
     let end = parser.run()?;
     debug_assert!(parser.frames.is_empty());
-    Ok((Expression::from_nodes(source.clone(), parser.nodes), end - offset))
+    Ok((Expression::from_nodes(source.clone(), parser.nodes), end))
 }
 
 /// The precedence of `^`, the tightest-binding binary operator.
@@ -226,6 +299,8 @@ enum Step {
 /// refused as soon as it is entered, not after reading to the bottom of it.
 struct Parser<'a> {
     lexer: Lexer<'a>,
+    /// Where parsing began, just past any opening delimiter.
+    start: usize,
     max_depth: usize,
     nodes: Vec<Node>,
     frames: Vec<Frame>,
@@ -235,6 +310,7 @@ impl<'a> Parser<'a> {
     fn new(source: &'a str, offset: usize, mode: ExprMode, options: &ParseOptions) -> Self {
         Self {
             lexer: Lexer::new(source, offset, mode),
+            start: offset,
             max_depth: options.max_depth,
             nodes: Vec::new(),
             frames: Vec::new(),
@@ -271,8 +347,14 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// A syntax error at `found`, which is not one of `what`.
+    /// A syntax error at `found`, which is not one of `what`. An interpolation
+    /// that runs into the end of the source is unclosed whatever it was waiting
+    /// for, and the end may be far from it, so that error is at its opener.
     fn expected(&self, what: &str, found: Token) -> Error {
+        if found.tok == Tok::End && matches!(self.lexer.mode, ExprMode::Interpolation) {
+            let opener = self.start - INTERPOLATION_OPEN.len()..self.start;
+            return parse_error(self.lexer.source(), opener, "unclosed interpolation, expected '}'".to_string());
+        }
         let found_text = match found.tok {
             Tok::End => "the end of the input".to_string(),
             Tok::Int | Tok::Float => "a number".to_string(),
@@ -609,9 +691,9 @@ mod tests {
     #[test]
     fn test_interpolated_expr() {
         let input: Arc<str> = Arc::from("ab${123}x");
-        let (expr, idx) = parse_internal(&input, 4, ExprMode::Interpolation, &ParseOptions::default()).unwrap();
+        let (expr, end) = parse_interpolation_at(&input, 2, &ParseOptions::default()).unwrap();
         assert_eq!(structure(&expr), "123");
-        assert_eq!(idx, 4);
+        assert_eq!(end, 8);
         // positions are in the whole input, which the expression shares
         assert_eq!(expr.source(), "ab${123}x");
         assert_eq!(expr.span(), 4..7);

@@ -105,8 +105,7 @@ pub(super) fn compile(source: &Arc<str>, options: &parser::ParseOptions) -> Resu
         let (end, op, tag) = if tail.starts_with("$${") || tail.starts_with("{%%") || tail.starts_with("{##") {
             (start + 3, Some(Op::Escape(start..start + 3)), None)
         } else if tail.starts_with("${") {
-            let (expr, n) = parser::parse_internal(source, start + 2, parser::ExprMode::Interpolation, options)?;
-            let end = start + 2 + n;
+            let (expr, end) = parser::parse_interpolation_at(source, start, options)?;
             (end, Some(Op::Print(expr, start..end)), None)
         } else if let Some(comment) = tail.strip_prefix("{#") {
             let n = comment.find("#}").ok_or_else(|| syntax(source, start..start + 2, "unclosed comment"))?;

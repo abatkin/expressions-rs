@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 Parse one interpolation in a larger source
+
+- Added `parser::parse_interpolation_at` to parse a single `${...}` at a known byte offset, for hosts that embed interpolations in a format of their own. It returns the expression and the offset just past the closing `}`, reads nothing after that, and shares the source instead of copying it. (#34)
+- When the input ends before an interpolation is complete, the error is now `unclosed interpolation, expected '}'`, located at its `${` instead of at the end of the input. This applies to `Template` and `BlockTemplate` too. Other syntax errors, including an unterminated string, are still located where they occur. (#34)
+
 ## 0.8.0 Block templates
 
 - Added [`se-render`](se-render/README.md) to render block templates from a file or stdin and write to stdout or `-o FILE`. Pass strings with `--var`, typed expressions with `--expr`, or load JSON, YAML, TOML and Java properties files with `--var-file` and `--expr-file`. Expressions can use earlier definitions, and command-line values override file entries. (#33)

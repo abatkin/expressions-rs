@@ -70,8 +70,8 @@ impl Template {
     /// Parse every `${...}` in `input`. Nothing is resolved or evaluated.
     ///
     /// Parse errors are [`ErrorKind::Parse`], located in `input` as a whole
-    /// rather than in the expression the error occurred in. A `${` with no
-    /// matching `}` is a parse error.
+    /// rather than in the expression the error occurred in. If the input ends
+    /// where a `${...}` still needs a token, the error is at its `${`.
     ///
     /// [`ErrorKind::Parse`]: crate::types::error::ErrorKind::Parse
     pub fn parse(input: &str) -> Result<Template> {
@@ -107,9 +107,7 @@ impl Template {
             // keeps error positions anchored to what the caller wrote -- otherwise
             // they would be relative to the slice, earlier and possibly on the
             // wrong line.
-            let start = dollar + 2;
-            let (expr, consumed) = parser::parse_internal(&source, start, parser::ExprMode::Interpolation, options)?;
-            let end = start + consumed;
+            let (expr, end) = parser::parse_interpolation_at(&source, dollar, options)?;
             segments.push(Segment::Expression { expr, span: dollar..end });
             pos = end;
         }
@@ -446,18 +444,18 @@ mod tests {
         assert_eq!(position(&err), (3, 9, input.find("* 3").unwrap()));
         assert_eq!(err.location().unwrap().snippet, "3 |     2 * * 3\n  |         ^");
 
-        // and an unclosed one, at the end of the template
+        // and an unclosed one, at its opener rather than the end of the template
         let input = "a ${x}\nb ${[1,\n  2]";
         let err = Template::parse(input).unwrap_err();
-        assert!(matches!(err.kind(), ErrorKind::Parse(m) if m == "expected an operator or '}', found the end of the input"), "{:?}", err);
-        assert_eq!(position(&err), (3, 5, input.len()));
-        assert_eq!(err.location().unwrap().snippet, "3 |   2]\n  |     ^");
+        assert!(matches!(err.kind(), ErrorKind::Parse(m) if m == "unclosed interpolation, expected '}'"), "{:?}", err);
+        assert_eq!(position(&err), (2, 3, 9));
+        assert_eq!(err.location().unwrap().snippet, "2 | b ${[1,\n  |   ^^");
     }
 
     #[test]
     fn unclosed_interpolation_is_a_parse_error() {
         // ............................01234567
-        assert_eq!(parse_failure("abc ${x"), (1, 8, 7));
+        assert_eq!(parse_failure("abc ${x"), (1, 5, 4));
         assert!(matches!(Template::parse("${").unwrap_err().kind(), ErrorKind::Parse(_)));
         assert!(matches!(Template::parse("a ${'}'").unwrap_err().kind(), ErrorKind::Parse(_)));
     }
