@@ -86,9 +86,9 @@ pub fn parse_expression_with(input: &str, options: &ParseOptions) -> Result<Expr
 ///
 /// `start` is the offset of the `$`. Returns the expression and the offset just
 /// past the closing `}`, so the whole interpolation is `start..end` and the host
-/// resumes reading at `end`. Nothing after the `}` is read, and `source` is
-/// shared rather than copied, so a host can call this for each interpolation in
-/// a large file.
+/// resumes reading at `end`. On success, nothing after the `}` is read, and
+/// `source` is shared rather than copied, so a host can call this for each
+/// interpolation in a large file.
 ///
 /// The syntax and limits are those of a `${...}` in
 /// [`Template::parse_with`](crate::template::Template::parse_with). Spans in the
