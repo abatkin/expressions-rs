@@ -283,6 +283,12 @@ fn unescape_string(source: &str, span: Range<usize>) -> Result<String> {
     // point at the backslash in the source.
     let inner_start = span.start + 1;
 
+    // Escape errors are located at the backslash, `i` bytes into `inner`.
+    let fail = |i: usize, message: String| {
+        let at = inner_start + i;
+        parse_error(source, at..at, message)
+    };
+
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.char_indices();
     while let Some((i, c)) = chars.next() {
@@ -291,14 +297,23 @@ fn unescape_string(source: &str, span: Range<usize>) -> Result<String> {
                 Some((_, 'n')) => out.push('\n'),
                 Some((_, '\\')) => out.push('\\'),
                 Some((_, next)) if next == escape_char => out.push(escape_char),
-                next => {
-                    let message = match next {
-                        Some((_, next)) => format!("unknown escape sequence: \\{}", next),
-                        None => "string literal ends in a trailing backslash".to_string(),
-                    };
-                    let at = inner_start + i;
-                    return Err(parse_error(source, at..at, message));
+                Some((_, 'u')) => {
+                    // Exactly four hexadecimal digits, checked one at a time: a sign
+                    // or a non-ASCII digit is not one.
+                    let mut code = 0;
+                    for _ in 0..4 {
+                        match chars.next().and_then(|(_, digit)| digit.to_digit(16)) {
+                            Some(digit) => code = code * 16 + digit,
+                            None => return Err(fail(i, "invalid Unicode escape: expected four hexadecimal digits after \\u".to_string())),
+                        }
+                    }
+                    match char::from_u32(code) {
+                        Some(c) => out.push(c),
+                        None => return Err(fail(i, format!("invalid Unicode escape: \\u{:04X} is a surrogate", code))),
+                    }
                 }
+                Some((_, next)) => return Err(fail(i, format!("unknown escape sequence: \\{}", next))),
+                None => return Err(fail(i, "string literal ends in a trailing backslash".to_string())),
             }
         } else {
             out.push(c);
@@ -484,6 +499,56 @@ mod tests {
         let (message, span) = failure(literal(r"'a\tb'").unwrap_err());
         assert_eq!(message, r"unknown escape sequence: \t");
         assert_eq!(span, 2..2);
+    }
+
+    #[test]
+    fn unicode_escapes() {
+        for (src, expected) in [
+            (r"'a\u000Db'", "a\rb"),
+            (r#""a\u000Db""#, "a\rb"),
+            (r"'\u001b'", "\x1b"),
+            (r"'\u001B'", "\x1b"),
+            (r"'\u0000'", "\0"),
+            (r"'\u00e9\uFFFF'", "é\u{FFFF}"),
+            // only the first four digits belong to the escape
+            (r"'\u00411'", "A1"),
+            // the escape gives the character and nothing else: not a closing quote,
+            // and not the start of another escape
+            (r"'\u0027'", "'"),
+            (r#""\u0022""#, "\""),
+            (r"'\u005Cn'", r"\n"),
+            (r"'\u005C\u0027'", r"\'"),
+            // an escaped backslash is not the start of one
+            (r"'\\u000D'", r"\u000D"),
+        ] {
+            assert_eq!(literal(src), Ok(Primitive::Str(expected.into())), "input: {:?}", src);
+        }
+        assert_eq!(tokens(r"'\u0027' + 1"), [(Str, r"'\u0027'"), (Plus, "+"), (Int, "1")]);
+    }
+
+    #[test]
+    fn malformed_unicode_escapes_point_at_the_backslash() {
+        let digits = r"invalid Unicode escape: expected four hexadecimal digits after \u";
+        for (src, message, at) in [
+            (r"'\u'", digits, 1),
+            (r"'\u00D'", digits, 1),
+            (r"'\u00G0'", digits, 1),
+            (r"'\u+00D'", digits, 1),
+            (r"'\u 00D'", digits, 1),
+            (r"'\U000D'", r"unknown escape sequence: \U", 1),
+            // a multibyte character among the digits
+            (r"'\u00é0'", digits, 1),
+            // digits in other scripts are not hexadecimal digits
+            (r"'\u００００'", digits, 1),
+            (r"'é\uD800'", r"invalid Unicode escape: \uD800 is a surrogate", 3),
+            (r"'\udfff'", r"invalid Unicode escape: \uDFFF is a surrogate", 1),
+            // surrogates do not pair up
+            (r"'\uD83D\uDE00'", r"invalid Unicode escape: \uD83D is a surrogate", 1),
+        ] {
+            assert_eq!(failure(literal(src).unwrap_err()), (message.to_string(), at..at), "input: {:?}", src);
+        }
+        // an escaped quote after a short escape still does not close the literal
+        assert_eq!(lex_error(r"'\u00\'"), ("unterminated string literal".to_string(), 0..1));
     }
 
     #[test]

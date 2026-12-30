@@ -4,10 +4,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use simple_expressions::evaluator::VariableResolver;
 use simple_expressions::parser::{ParseOptions, parse_interpolation_at};
 use simple_expressions::template::{BlockTemplate, Segment, Template};
 use simple_expressions::types::error::{Error, ErrorKind, Result};
 use simple_expressions::types::expression::Expression;
+use simple_expressions::types::value::Value;
 
 fn parse_at(source: &str, start: usize) -> Result<(Expression, usize)> {
     parse_interpolation_at(&Arc::from(source), start, &ParseOptions::default())
@@ -42,6 +44,35 @@ fn a_brace_ends_a_comment_but_not_a_string() {
     for source in ["${x // note}tail", "${'//}'}tail", r#"${"\"}"}tail"#, "${{'}': [1, {'a': '}'}]}}tail"] {
         let (_, end) = parse_at(source, 0).unwrap();
         assert_eq!(&source[end..], "tail", "source: {source:?}");
+    }
+}
+
+/// A Unicode escape in a string is a character of the string, so an escaped `}`
+/// does not close the interpolation.
+#[test]
+fn a_unicode_escape_in_a_string_is_not_a_brace() {
+    struct Empty;
+    impl VariableResolver for Empty {
+        fn resolve(&self, _: &str) -> Option<Value> {
+            None
+        }
+    }
+    let source = r"${'\u007D'}tail";
+    let (expr, end) = parse_at(source, 0).unwrap();
+    assert_eq!(&source[end..], "tail");
+    assert_eq!(expr.evaluate(&Empty).unwrap(), Value::from("}"));
+
+    assert_eq!(Template::parse(source).unwrap().evaluate(&Empty).unwrap(), "}tail");
+    assert_eq!(Template::parse(r"a${'\u000D'}b").unwrap().evaluate(&Empty).unwrap(), "a\rb");
+    let block = r#"{% if "\u0025}" == '%}' %}${'\u007D\u000d'}{% endif %}tail"#;
+    assert_eq!(BlockTemplate::parse(block).unwrap().evaluate(&Empty).unwrap(), "}\rtail");
+
+    // a malformed one is located at its backslash, in the whole source
+    for source in [r"ab ${'\u00D'}", r"ab ${'\uD800'}"] {
+        let err = parse_at(source, 3).unwrap_err();
+        assert_eq!(failure(&err).1, 6..6, "source: {source:?}");
+        assert_eq!(Template::parse(source).unwrap_err(), err);
+        assert_eq!(BlockTemplate::parse(source).unwrap_err(), err);
     }
 }
 

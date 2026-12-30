@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2 Unicode escape in string literals
+
+- String literals accept `\uXXXX`, with exactly four hexadecimal digits in either case, for the character with that code: `'a\u000Db'` holds a carriage return. This lets a host write control characters in a format that does not allow them raw. The escape gives that character and nothing else, so `'\u0027'` is a string holding one quote. Fewer than four hexadecimal digits, or a surrogate (`\uD800` to `\uDFFF`), is a parse error located at the backslash. `\u` used to be an unknown escape sequence, so no valid expression changes meaning. (#36)
+
 ## 0.8.1 Parse one interpolation in a larger source
 
 - Added `parser::parse_interpolation_at` to parse a single `${...}` at a known byte offset, for hosts that embed interpolations in a format of their own. It returns the expression and the offset just past the closing `}`, reads nothing after that, and shares the source instead of copying it. (#34)
