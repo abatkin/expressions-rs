@@ -14,8 +14,10 @@
 //! **Literals.** Integers are 64-bit and signed (`42`); a sign is a unary operator,
 //! so `-5` is `-` applied to `5`. Floats need digits after the point or an
 //! exponent (`1.5`, `.5`, `1e10`). Strings use `'` or `"`; the only escapes are
-//! `\n`, `\\` and the string's own quote, and raw line breaks are kept. Booleans
-//! are `true` and `false`.
+//! `\n`, `\\`, the string's own quote and `\uXXXX`, and raw line breaks are kept.
+//! `\uXXXX` is the character with that code, written as exactly four hexadecimal
+//! digits in either case (`\u000D` is a carriage return); a surrogate, `\uD800` to
+//! `\uDFFF`, is an error. Booleans are `true` and `false`.
 //!
 //! **Collections.** Lists `[1, "a", x]` and dictionaries `{"a": 1, k: v}`. A key
 //! may be any expression that evaluates to a string; a duplicate key replaces the
